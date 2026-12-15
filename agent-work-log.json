@@ -1,0 +1,46 @@
+[
+  {
+    "timestamp": "2026-05-07T08:23:00+09:00",
+    "user_request_summary": "OLEドラッグアウト機能の実装。アプリ内のファイルを外部エクスプローラーへドラッグしてコピーできるようにしたい。",
+    "ai_interpretation": "windows-rsを使用してIDataObjectとIDropSourceを実装し、CF_HDROP形式でファイルを渡す。Alt+ドラッグをトリガーとして外部コピーを実現する。",
+    "status": "completed",
+    "duration_minutes": 45,
+    "files_changed": [
+      "src/drag_handler.rs",
+      "src/app.rs",
+      "Cargo.toml"
+    ],
+    "executed_actions": [
+      "IDataObject_Impl, IDropSource_Implのトレイト実装",
+      "OleInitializeによるOLE初期化",
+      "IEnumFORMATETCの実装によるエクスプローラー互換性の確保",
+      "Altキー押下状態を判定するドラッグトリガーの追加"
+    ],
+    "notes": "最初は禁止マークが出ていたが、OleInitializeとIEnumFORMATETCの追加により正常にコピー可能になった。"
+  },
+  {
+    "timestamp": "2026-05-07T08:39:00+09:00",
+    "user_request_summary": "Python版ChainFlowSearchのロジックを参考に、Rust版の独立した検索ツールを実装。タブ機能とメモリキャッシュ(*)を重視。",
+    "ai_interpretation": "管理性を高めるためにマルチバイナリ構成とし、jwalkとrayonを駆使した爆速スキャン・フィルタリングを実現する。ファイラーからのパス継承も考慮する。",
+    "status": "completed",
+    "duration_minutes": 60,
+    "files_changed": [
+      "Cargo.toml",
+      "src/lib.rs",
+      "src/bin/filer.rs",
+      "src/bin/search.rs",
+      "src/search/engine.rs",
+      "src/search/app.rs",
+      "src/search/types.rs"
+    ],
+    "executed_actions": [
+      "プロジェクトのマルチバイナリ化 (filer, search)",
+      "共有ライブラリ src/lib.rs の抽出",
+      "jwalkを用いた並列ディレクトリ走査の実装",
+      "rayonを用いたメモリ内スナップショットの高速フィルタリング実装",
+      "eguiによるタブ管理UIの実装",
+      "default-run = 'filer' の設定追加"
+    ],
+    "notes": "Python版の'*'による全件キャッシュ思想を完全再現。Rustの並列処理能力により、大規模ディレクトリでも快適な検索が可能。"
+  }
+]

@@ -1,0 +1,16 @@
+{
+  "extension_colors": {
+    "png": "#FF55FF",
+    "docx": "#5555FF",
+    "rs": "#FFAA55",
+    "txt": "#AAAAAA",
+    "pdf": "#FF5555",
+    "py": "#FFFF55",
+    "jpg": "#FF55FF",
+    "zip": "#AAAA55",
+    "xlsx": "#55FF55",
+    "csv": "#55FF55",
+    "exe": "#FF0000",
+    "md": "#55FFFF"
+  }
+}
