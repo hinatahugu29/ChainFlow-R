@@ -7,6 +7,7 @@ pub mod search;
 pub mod session;
 pub mod shortcut_lnk;
 pub mod shortcuts;
+pub mod tools;
 pub mod types;
 pub mod ui;
 pub mod undo;

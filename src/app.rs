@@ -13,6 +13,7 @@ use crate::lane::{Column, Lane, Section, Tab};
 use crate::preview::PreviewCache;
 use crate::session;
 use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameActions};
+use crate::tools::{self, ExternalTool};
 use crate::types::{
     ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
     FileOpAction, FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
@@ -37,6 +38,9 @@ pub struct FilerApp {
     pub quick_access: QuickAccessConfig,
     pub drives: Vec<PathBuf>,
     pub standard_folders: Vec<QuickAccessItem>,
+    pub external_tools: Vec<ExternalTool>,
+    pub recent_paths: Vec<PathBuf>,
+    pub hidden_deleted_paths: HashSet<PathBuf>,
 
     // ドラッグ＆ドロップ関連
     pub dragging_paths: Option<Vec<PathBuf>>,
@@ -89,7 +93,8 @@ impl FilerApp {
             session::load_or_create_quick_access(Path::new(session::QUICK_ACCESS_FILE));
         let standard_folders = session::collect_standard_folders();
         let drives = session::collect_drives();
-        let (tabs, active_tab_idx, next_lane_id) =
+        let external_tools = tools::load_external_tools(Path::new(tools::TOOLS_FILE));
+        let (tabs, active_tab_idx, next_lane_id, recent_paths) =
             session::load_tabs_or_default(Path::new(session::SESSION_FILE), default_root);
 
         let mut app = Self {
@@ -107,6 +112,9 @@ impl FilerApp {
             quick_access,
             drives,
             standard_folders,
+            external_tools,
+            recent_paths,
+            hidden_deleted_paths: HashSet::new(),
             dragging_paths: None,
             fav_drag_idx: None,
             fav_drop_target_idx: None,
@@ -145,9 +153,25 @@ impl FilerApp {
     }
 
     pub fn save_session_now(&mut self) {
-        session::save_session_file(&self.tabs, self.active_tab_idx, Path::new(session::SESSION_FILE));
+        session::save_session_file(
+            &self.tabs,
+            self.active_tab_idx,
+            &self.recent_paths,
+            Path::new(session::SESSION_FILE),
+        );
         self.session_dirty = false;
         self.last_session_dirty_at = None;
+    }
+
+    pub fn record_recent_path(&mut self, path: &Path) {
+        if !path.is_dir() {
+            return;
+        }
+        self.recent_paths.retain(|p| p.as_path() != path);
+        self.recent_paths.insert(0, path.to_path_buf());
+        if self.recent_paths.len() > 30 {
+            self.recent_paths.truncate(30);
+        }
     }
 
     fn flush_debounced_session_save(&mut self) {
@@ -181,6 +205,8 @@ impl FilerApp {
     }
 
     pub fn force_refresh_all(&mut self) {
+        // F5 時は伏せていたパスも実体の有無を確かめ直して再表示を許可する
+        self.hidden_deleted_paths.retain(|p| !p.exists());
         self.preview_cache.invalidate();
         self.reload_all_sections();
     }
@@ -272,12 +298,45 @@ impl FilerApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if let Some(lane) = tab.lanes.get_mut(lane_idx) {
                 load_lid = Some(lane.id);
-                lane.reset_to_path(new_path.clone());
+                lane.navigate_to(new_path.clone());
             }
             tab.update_name();
         }
         if let Some(lid) = load_lid {
+            self.record_recent_path(&new_path);
             self.load_directory_for_section(lid, new_path);
+            self.mark_session_dirty();
+        }
+    }
+
+    pub fn lane_go_back(&mut self, lane_idx: usize) {
+        let mut target = None;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get_mut(lane_idx) {
+                if let Some(prev) = lane.go_back() {
+                    target = Some((lane.id, prev));
+                }
+            }
+            tab.update_name();
+        }
+        if let Some((lid, p)) = target {
+            self.load_directory_for_section(lid, p);
+            self.mark_session_dirty();
+        }
+    }
+
+    pub fn lane_go_forward(&mut self, lane_idx: usize) {
+        let mut target = None;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get_mut(lane_idx) {
+                if let Some(next) = lane.go_forward() {
+                    target = Some((lane.id, next));
+                }
+            }
+            tab.update_name();
+        }
+        if let Some((lid, p)) = target {
+            self.load_directory_for_section(lid, p);
             self.mark_session_dirty();
         }
     }
@@ -442,8 +501,17 @@ impl FilerApp {
                 AppMessage::DirectoryLoaded {
                     lane_id,
                     path,
-                    entries,
+                    mut entries,
                 } => {
+                    // 実体が再作成されていた場合は伏せ札を自動解除する
+                    if !self.hidden_deleted_paths.is_empty() {
+                        for e in &entries {
+                            if self.hidden_deleted_paths.contains(&e.path) && e.path.exists() {
+                                self.hidden_deleted_paths.remove(&e.path);
+                            }
+                        }
+                        entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
+                    }
                     for tab in &mut self.tabs {
                         if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
                             for col in &mut lane.columns {
@@ -474,12 +542,37 @@ impl FilerApp {
                 AppMessage::FileOperationFinished {
                     op_id,
                     affected_dirs,
+                    removed_paths,
+                    restored_paths,
                     errors,
                     undo_record,
                 } => {
                     if let Some(finished_id) = op_id {
                         if self.active_file_op.as_ref().is_some_and(|o| o.id == finished_id) {
                             self.active_file_op = None;
+                        }
+                    }
+                    // 作り直し・Undo復元されたパスの伏せ札を解除
+                    for p in &restored_paths {
+                        self.hidden_deleted_paths.remove(p);
+                    }
+                    // 移動元・削除対象を全タブ・全レーンから即座に伏せる（SMB ゴースト対策）
+                    if !removed_paths.is_empty() {
+                        let removed_set: HashSet<PathBuf> = removed_paths.into_iter().collect();
+                        for p in &removed_set {
+                            self.hidden_deleted_paths.insert(p.clone());
+                        }
+                        for tab in &mut self.tabs {
+                            for lane in &mut tab.lanes {
+                                for col in &mut lane.columns {
+                                    for sec in &mut col.sections {
+                                        sec.remove_paths(&removed_set);
+                                    }
+                                }
+                                for sel in &mut lane.selected_paths {
+                                    sel.retain(|p| !removed_set.contains(p));
+                                }
+                            }
                         }
                     }
                     if !errors.is_empty() {

@@ -564,6 +564,16 @@ pub fn spawn_planned_transfer(
             }
         }
 
+        let removed_paths: Vec<PathBuf> = if action == ClipboardAction::Move {
+            succeeded_pairs.iter().map(|(s, _)| s.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let restored_paths: Vec<PathBuf> = match action {
+            ClipboardAction::Move => succeeded_pairs.iter().map(|(_, d)| d.clone()).collect(),
+            ClipboardAction::Copy => created_copies.clone(),
+        };
+
         let undo_record = match action {
             ClipboardAction::Move if !succeeded_pairs.is_empty() => Some(UndoRecord::Move {
                 pairs: succeeded_pairs,
@@ -577,6 +587,8 @@ pub fn spawn_planned_transfer(
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: Some(op_id),
             affected_dirs: affected.into_iter().collect(),
+            removed_paths,
+            restored_paths,
             errors,
             undo_record,
         });
@@ -589,17 +601,22 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
         if let Some(parent) = from.parent() {
             affected.push(parent.to_path_buf());
         }
-        let (errors, undo_record) = match rename_entry(&from, &to_name) {
+        let (errors, removed_paths, restored_paths, undo_record) = match rename_entry(&from, &to_name)
+        {
             Ok(target) if target != from => (
                 Vec::new(),
+                vec![from.clone()],
+                vec![target.clone()],
                 Some(UndoRecord::Rename { from, to: target }),
             ),
-            Ok(_) => (Vec::new(), None),
-            Err(e) => (vec![e], None),
+            Ok(_) => (Vec::new(), Vec::new(), Vec::new(), None),
+            Err(e) => (vec![e], Vec::new(), Vec::new(), None),
         };
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: None,
             affected_dirs: affected,
+            removed_paths,
+            restored_paths,
             errors,
             undo_record,
         });
@@ -613,14 +630,16 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
 
-        let errors = match move_to_trash(&paths) {
-            Ok(()) => Vec::new(),
-            Err(e) => vec![e],
+        let (errors, removed_paths) = match move_to_trash(&paths) {
+            Ok(()) => (Vec::new(), paths),
+            Err(e) => (vec![e], Vec::new()),
         };
 
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: None,
             affected_dirs: affected.into_iter().collect(),
+            removed_paths,
+            restored_paths: Vec::new(),
             errors,
             undo_record: None,
         });
@@ -631,19 +650,23 @@ pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<P
     rt.spawn(async move {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
+        let mut removed_paths = Vec::new();
 
         for path in paths {
             if let Some(parent) = path.parent() {
                 affected.insert(parent.to_path_buf());
             }
-            if let Err(e) = delete_entry_permanently(&path) {
-                errors.push(e);
+            match delete_entry_permanently(&path) {
+                Ok(()) => removed_paths.push(path),
+                Err(e) => errors.push(e),
             }
         }
 
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: None,
             affected_dirs: affected.into_iter().collect(),
+            removed_paths,
+            restored_paths: Vec::new(),
             errors,
             undo_record: None,
         });
@@ -656,13 +679,15 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
         if let Some(parent) = target.parent() {
             affected.push(parent.to_path_buf());
         }
-        let errors = match create_entry(is_dir, &target) {
-            Ok(_) => Vec::new(),
-            Err(e) => vec![e],
+        let (errors, restored_paths) = match create_entry(is_dir, &target) {
+            Ok(_) => (Vec::new(), vec![target]),
+            Err(e) => (vec![e], Vec::new()),
         };
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: None,
             affected_dirs: affected,
+            removed_paths: Vec::new(),
+            restored_paths,
             errors,
             undo_record: None,
         });

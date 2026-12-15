@@ -17,6 +17,7 @@ pub fn show_central_lanes(
     let active_tab_idx = app.active_tab_idx;
     let theme_snapshot = app.theme.clone();
     let mut session_dirty = false;
+    let mut history_nav: Option<(usize, bool)> = None; // (lane_idx, is_back)
 
     egui::CentralPanel::default().show(ctx, |ui| {
         // タブバー
@@ -113,12 +114,32 @@ pub fn show_central_lanes(
                                         ui.set_min_height(lane.height);
                                         ui.set_max_height(lane.height);
 
-                                        // レーンヘッダ（パス入力）
+                                        // レーンヘッダ（履歴戻る/進む＋パス入力）
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new(format!("Lane #{}", lane.id + 1))
                                                     .weak(),
                                             );
+                                            if ui
+                                                .add_enabled(
+                                                    !lane.history_back.is_empty(),
+                                                    egui::Button::new("◀").small(),
+                                                )
+                                                .on_hover_text("戻る (Alt+←)")
+                                                .clicked()
+                                            {
+                                                history_nav = Some((lane_idx, true));
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !lane.history_forward.is_empty(),
+                                                    egui::Button::new("▶").small(),
+                                                )
+                                                .on_hover_text("進む (Alt+→)")
+                                                .clicked()
+                                            {
+                                                history_nav = Some((lane_idx, false));
+                                            }
                                             let p_resp = ui.text_edit_singleline(&mut lane.path_input);
                                             if p_resp.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -707,6 +728,14 @@ pub fn show_central_lanes(
 
     if session_dirty {
         app.mark_session_dirty();
+    }
+
+    if let Some((l_idx, is_back)) = history_nav {
+        if is_back {
+            app.lane_go_back(l_idx);
+        } else {
+            app.lane_go_forward(l_idx);
+        }
     }
 
     // 遅延選択・遅延パス変更を適用

@@ -118,6 +118,8 @@ pub struct TabSession {
 pub struct AppSession {
     pub tabs: Vec<TabSession>,
     pub active_tab_idx: usize,
+    #[serde(default)]
+    pub recent_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,6 +219,8 @@ pub enum AppMessage {
     FileOperationFinished {
         op_id: Option<u64>,
         affected_dirs: Vec<PathBuf>,
+        removed_paths: Vec<PathBuf>,
+        restored_paths: Vec<PathBuf>,
         errors: Vec<String>,
         undo_record: Option<UndoRecord>,
     },

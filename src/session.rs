@@ -71,9 +71,14 @@ pub fn collect_drives() -> Vec<PathBuf> {
     drives
 }
 
-pub fn build_app_session(tabs: &[Tab], active_tab_idx: usize) -> AppSession {
+pub fn build_app_session(
+    tabs: &[Tab],
+    active_tab_idx: usize,
+    recent_paths: &[PathBuf],
+) -> AppSession {
     AppSession {
         active_tab_idx,
+        recent_paths: recent_paths.to_vec(),
         tabs: tabs
             .iter()
             .map(|t| TabSession {
@@ -107,8 +112,11 @@ pub fn build_app_session(tabs: &[Tab], active_tab_idx: usize) -> AppSession {
     }
 }
 
-pub fn restore_tabs_from_session(session: AppSession) -> Option<(Vec<Tab>, usize, usize)> {
+pub fn restore_tabs_from_session(
+    session: AppSession,
+) -> Option<(Vec<Tab>, usize, usize, Vec<PathBuf>)> {
     let tab_count = session.tabs.len();
+    let recent_paths = session.recent_paths;
     let mut next_lane_id = 0;
     let mut tabs = Vec::new();
 
@@ -152,11 +160,14 @@ pub fn restore_tabs_from_session(session: AppSession) -> Option<(Vec<Tab>, usize
         None
     } else {
         let active = session.active_tab_idx.min(tab_count.saturating_sub(1)).min(tabs.len() - 1);
-        Some((tabs, active, next_lane_id))
+        Some((tabs, active, next_lane_id, recent_paths))
     }
 }
 
-pub fn load_tabs_or_default(session_path: &Path, default_root: PathBuf) -> (Vec<Tab>, usize, usize) {
+pub fn load_tabs_or_default(
+    session_path: &Path,
+    default_root: PathBuf,
+) -> (Vec<Tab>, usize, usize, Vec<PathBuf>) {
     if let Ok(content) = std::fs::read_to_string(session_path) {
         if let Ok(session) = serde_json::from_str::<AppSession>(&content) {
             if let Some(restored) = restore_tabs_from_session(session) {
@@ -167,11 +178,16 @@ pub fn load_tabs_or_default(session_path: &Path, default_root: PathBuf) -> (Vec<
 
     let mut next_lane_id = 0;
     let tabs = vec![Tab::new("Home".to_string(), default_root, &mut next_lane_id)];
-    (tabs, 0, next_lane_id)
+    (tabs, 0, next_lane_id, Vec::new())
 }
 
-pub fn save_session_file(tabs: &[Tab], active_tab_idx: usize, path: &Path) {
-    let session = build_app_session(tabs, active_tab_idx);
+pub fn save_session_file(
+    tabs: &[Tab],
+    active_tab_idx: usize,
+    recent_paths: &[PathBuf],
+    path: &Path,
+) {
+    let session = build_app_session(tabs, active_tab_idx, recent_paths);
     if let Ok(j) = serde_json::to_string_pretty(&session) {
         let _ = std::fs::write(path, j);
     }
@@ -186,11 +202,12 @@ mod tests {
         let mut next_id = 0;
         let mut tab = Tab::new("Work".to_string(), PathBuf::from("C:\\Work"), &mut next_id);
         tab.toggle_bucket(PathBuf::from("C:\\Work\\item.txt"));
-        let session = build_app_session(&[tab], 0);
+        let recent = vec![PathBuf::from("C:\\Recent")];
+        let session = build_app_session(&[tab], 0, &recent);
         let json = serde_json::to_string(&session).expect("serialize");
         let parsed: AppSession = serde_json::from_str(&json).expect("deserialize");
 
-        let (restored_tabs, active, restored_next_id) =
+        let (restored_tabs, active, restored_next_id, restored_recent) =
             restore_tabs_from_session(parsed).expect("restore");
         assert_eq!(restored_tabs.len(), 1);
         assert_eq!(active, 0);
@@ -199,5 +216,6 @@ mod tests {
         assert_eq!(restored_tabs[0].lanes[0].path_input, "C:\\Work");
         assert_eq!(restored_tabs[0].lanes[0].columns.len(), 1);
         assert_eq!(restored_tabs[0].bucket, vec![PathBuf::from("C:\\Work\\item.txt")]);
+        assert_eq!(restored_recent, recent);
     }
 }

@@ -116,10 +116,28 @@ pub fn execute_undo_record(record: &UndoRecord) -> (Vec<PathBuf>, Vec<String>) {
 
 pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
     rt.spawn(async move {
+        let (removed_paths, restored_paths) = match &record {
+            UndoRecord::Move { pairs } => (
+                pairs.iter().map(|(_, d)| d.clone()).collect(),
+                pairs.iter().map(|(s, _)| s.clone()).collect(),
+            ),
+            UndoRecord::Rename { from, to } => (vec![to.clone()], vec![from.clone()]),
+            UndoRecord::Copy { created } => (created.clone(), Vec::new()),
+        };
         let (affected_dirs, errors) = execute_undo_record(&record);
         let _ = tx.send(AppMessage::FileOperationFinished {
             op_id: None,
             affected_dirs,
+            removed_paths: if errors.is_empty() {
+                removed_paths
+            } else {
+                Vec::new()
+            },
+            restored_paths: if errors.is_empty() {
+                restored_paths
+            } else {
+                Vec::new()
+            },
             errors,
             undo_record: None,
         });

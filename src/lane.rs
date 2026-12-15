@@ -84,6 +84,15 @@ impl Section {
         self.entries_dirty = true;
     }
 
+    /// 移動・削除されたパスを即座に一覧から伏せる（SMB等でのゴースト対策）
+    pub fn remove_paths(&mut self, removed: &HashSet<PathBuf>) {
+        let before = self.entries.len();
+        self.entries.retain(|e| !removed.contains(&e.path));
+        if self.entries.len() != before {
+            self.entries_dirty = true;
+        }
+    }
+
     pub fn clear_for_reload(&mut self, new_path: Option<PathBuf>) {
         if let Some(p) = new_path {
             self.path = p;
@@ -197,6 +206,8 @@ pub struct Lane {
     pub columns: Vec<Column>,
     pub selected_paths: Vec<HashSet<PathBuf>>,
     pub height: f32,
+    pub history_back: Vec<PathBuf>,
+    pub history_forward: Vec<PathBuf>,
 }
 
 impl Lane {
@@ -207,6 +218,8 @@ impl Lane {
             columns: Vec::new(),
             selected_paths: Vec::new(),
             height: 300.0,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
         }
     }
 
@@ -223,6 +236,38 @@ impl Lane {
         self.columns.clear();
         self.columns.push(Column::new(vec![Section::new(path)]));
         self.selected_paths.push(HashSet::new());
+    }
+
+    pub fn navigate_to(&mut self, path: PathBuf) {
+        let current = PathBuf::from(&self.path_input);
+        if current != path && !self.path_input.is_empty() {
+            self.history_back.push(current);
+            if self.history_back.len() > 50 {
+                self.history_back.remove(0);
+            }
+            self.history_forward.clear();
+        }
+        self.reset_to_path(path);
+    }
+
+    pub fn go_back(&mut self) -> Option<PathBuf> {
+        let prev = self.history_back.pop()?;
+        let current = PathBuf::from(&self.path_input);
+        if !self.path_input.is_empty() {
+            self.history_forward.push(current);
+        }
+        self.reset_to_path(prev.clone());
+        Some(prev)
+    }
+
+    pub fn go_forward(&mut self) -> Option<PathBuf> {
+        let next = self.history_forward.pop()?;
+        let current = PathBuf::from(&self.path_input);
+        if !self.path_input.is_empty() {
+            self.history_back.push(current);
+        }
+        self.reset_to_path(next.clone());
+        Some(next)
     }
 }
 
@@ -339,6 +384,20 @@ mod tests {
             names,
             vec!["File1.txt", "file2.txt", "file03.txt", "file10.txt", "file20.txt"]
         );
+    }
+
+    #[test]
+    fn lane_history_back_and_forward() {
+        let mut lane = Lane::new_with_root(0, PathBuf::from("C:\\A"));
+        lane.navigate_to(PathBuf::from("C:\\B"));
+        lane.navigate_to(PathBuf::from("C:\\C"));
+        assert_eq!(lane.path_input, "C:\\C");
+
+        assert_eq!(lane.go_back(), Some(PathBuf::from("C:\\B")));
+        assert_eq!(lane.go_back(), Some(PathBuf::from("C:\\A")));
+        assert_eq!(lane.go_back(), None);
+        assert_eq!(lane.go_forward(), Some(PathBuf::from("C:\\B")));
+        assert_eq!(lane.path_input, "C:\\B");
     }
 
     #[test]

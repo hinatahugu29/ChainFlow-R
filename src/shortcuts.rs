@@ -207,6 +207,20 @@ pub fn handle_global_shortcuts(
         app.force_refresh_all();
     }
 
+    // 履歴の戻る / 進む (Alt + ← / →)
+    if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
+        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+            app.lane_go_back(l_idx);
+        }
+        return;
+    }
+    if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
+        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+            app.lane_go_forward(l_idx);
+        }
+        return;
+    }
+
     // キーボード駆動ナビゲーション (↑↓←→ / Backspace / Esc)
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
         navigate_vertical(app, 1);

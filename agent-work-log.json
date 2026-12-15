@@ -262,5 +262,38 @@
     "uploaded_images": [],
     "notes": "P3完了。P5用のWin32_Graphics_Dwm featureも先取り追加済み。次マイルストーンはP4。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T00:37:00+09:00",
+    "user_request_summary": "P4としてfiler⇄search連携・Slash Menu外部ツール起動（tools.json対応）、Path History（戻る/進む/最近開いたフォルダ）、およびSMBゴースト対策を実装・テスト・コミット。",
+    "task_summary": "P4実装: 外部ツール・Search連携、Path History、SMBゴースト対策",
+    "ai_interpretation": "つまり、Filerを司令塔としてSearchやターミナル・カスタムツールをカレントパス引き継ぎで即座に起動できるようにし、履歴による快適な行き来とネットワーク共有上での残像防止を両立させたいということですね。",
+    "status": "completed",
+    "duration_minutes": 4,
+    "files_changed": [
+      "src/tools.rs",
+      "src/lib.rs",
+      "src/types.rs",
+      "src/lane.rs",
+      "src/session.rs",
+      "src/file_ops.rs",
+      "src/undo.rs",
+      "src/app.rs",
+      "src/shortcuts.rs",
+      "src/ui/palette.rs",
+      "src/ui/sidebar.rs",
+      "src/ui/lane_view.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "src/tools.rs を新規作成し、search.exe 起動・ターミナル起動・tools.json 読み込み（{path}展開）を実装",
+      "Slash Menu (Ctrl+P) へ Search / ターミナル / カスタムツール起動を統合",
+      "Lane に戻る/進む履歴（Alt+←/→ およびヘッダボタン）とサイドバーの RECENT セクション（セッション永続化）を追加",
+      "hidden_deleted_paths による SMB ゴースト即除外＋実体復活/F5時の自動解除ロジックを実装",
+      "履歴・ツール引数展開の単体テストを追加し、Clippy警告ゼロ・23テスト全パスを確認"
+    ],
+    "uploaded_images": [],
+    "notes": "P4完了。次マイルストーンは最終のP5（ダークタイトルバー・ステータスバー・全体検証）。",
+    "artifacts": []
   }
 ]

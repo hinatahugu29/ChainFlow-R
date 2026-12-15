@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::app::FilerApp;
 use crate::shortcuts::FrameActions;
+use crate::tools;
 use crate::types::{FileOpAction, PaletteMode};
 
 pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut FrameActions) {
@@ -32,14 +33,22 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
 
                 match app.palette_mode.clone() {
                     PaletteMode::Command => {
-                        let all_commands = [
-                            ("📄 新規ファイル作成", "create_file"),
-                            ("📁 新規フォルダ作成", "create_folder"),
-                            ("✏ 名前変更 (F2)", "rename"),
-                            ("🗑 削除 (Del)", "delete"),
-                            ("📋 コピー (Ctrl+C)", "copy"),
-                            ("✂ 切り取り (Ctrl+X)", "cut"),
+                        let mut all_commands: Vec<(String, String)> = vec![
+                            ("🔍 ChainFlow Search を開く".to_string(), "launch_search".to_string()),
+                            ("💻 ターミナルで開く".to_string(), "launch_terminal".to_string()),
+                            ("📄 新規ファイル作成".to_string(), "create_file".to_string()),
+                            ("📁 新規フォルダ作成".to_string(), "create_folder".to_string()),
+                            ("✏ 名前変更 (F2)".to_string(), "rename".to_string()),
+                            ("🗑 ゴミ箱へ移動 (Del)".to_string(), "delete".to_string()),
+                            ("📋 コピー (Ctrl+C)".to_string(), "copy".to_string()),
+                            ("✂ 切り取り (Ctrl+X)".to_string(), "cut".to_string()),
                         ];
+                        for (idx, tool) in app.external_tools.iter().enumerate() {
+                            all_commands.push((
+                                format!("🛠 {}", tool.name),
+                                format!("ext_tool:{}", idx),
+                            ));
+                        }
                         let query_lower = app.palette_input.to_lowercase();
                         let filtered: Vec<_> = all_commands
                             .into_iter()
@@ -63,7 +72,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
 
                         for (i, (name, id)) in filtered.iter().enumerate() {
                             let is_selected = i == app.palette_selected_idx;
-                            let resp = ui.selectable_label(is_selected, *name);
+                            let resp = ui.selectable_label(is_selected, name);
                             if resp.clicked()
                                 || (is_selected && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
@@ -105,7 +114,19 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                     })
                                     .unwrap_or_default();
 
-                                match *id {
+                                match id.as_str() {
+                                    "launch_search" => {
+                                        if let Err(e) = tools::launch_search_tool(&current_path) {
+                                            app.last_errors = vec![e];
+                                        }
+                                        close_palette = true;
+                                    }
+                                    "launch_terminal" => {
+                                        if let Err(e) = tools::launch_terminal(&current_path) {
+                                            app.last_errors = vec![e];
+                                        }
+                                        close_palette = true;
+                                    }
                                     "create_file" => {
                                         app.palette_mode = PaletteMode::InputFileName {
                                             is_dir: false,
@@ -147,6 +168,19 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                     "cut" => {
                                         if !selected_paths.is_empty() {
                                             execute_op = Some(FileOpAction::Cut(selected_paths));
+                                        }
+                                        close_palette = true;
+                                    }
+                                    other if other.starts_with("ext_tool:") => {
+                                        if let Ok(idx) = other["ext_tool:".len()..].parse::<usize>()
+                                        {
+                                            if let Some(tool) = app.external_tools.get(idx) {
+                                                if let Err(e) =
+                                                    tools::launch_external_tool(tool, &current_path)
+                                                {
+                                                    app.last_errors = vec![e];
+                                                }
+                                            }
                                         }
                                         close_palette = true;
                                     }

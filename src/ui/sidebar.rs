@@ -268,6 +268,34 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                         });
                     }
                 }
+
+                // RECENT セクション（最近開いたフォルダ履歴）
+                if !app.recent_paths.is_empty() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    ui.label(
+                        egui::RichText::new("🕒 RECENT")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(100, 160, 220)),
+                    );
+                    ui.add_space(2.0);
+                    for recent in app.recent_paths.iter().take(8) {
+                        let name = recent
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_else(|| recent.to_str().unwrap_or("/"));
+                        if ui
+                            .selectable_label(false, format!("📂 {}", name))
+                            .on_hover_text(recent.to_string_lossy())
+                            .clicked()
+                        {
+                            qa_action = Some(recent.clone());
+                        }
+                    }
+                }
             });
         });
 
