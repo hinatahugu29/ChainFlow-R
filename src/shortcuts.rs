@@ -196,6 +196,37 @@ pub fn handle_global_shortcuts(
         app.show_quick_look = !app.show_quick_look;
     }
 
+    // Undo (Ctrl+Z)
+    if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+        app.trigger_undo();
+        return;
+    }
+
+    // 強制リフレッシュ (F5)
+    if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+        app.force_refresh_all();
+    }
+
+    // キーボード駆動ナビゲーション (↑↓←→ / Backspace / Esc)
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+        navigate_vertical(app, 1);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+        navigate_vertical(app, -1);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+        navigate_right(app);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+        navigate_left(app);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+        navigate_parent_dir(app);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !app.show_quick_look {
+        clear_active_selection(app);
+    }
+
     // ファイル操作ショートカット（重複を解消して一本化）
     if let Some((l_idx, c_idx)) = resolve_target_column(app) {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
@@ -241,6 +272,8 @@ pub fn handle_global_shortcuts(
             if let Some(path) = paths.into_iter().next() {
                 if path.is_file() {
                     actions.deferred_file_op = Some(FileOpAction::Open(path));
+                } else if path.is_dir() {
+                    navigate_right(app);
                 }
             }
         }
@@ -332,6 +365,139 @@ pub fn handle_global_shortcuts(
             }
         }
     }
+}
+
+/// アクティブ（未設定時は最後のアクティブレーンの先頭カラム）を返す
+fn resolve_or_default_column(app: &FilerApp) -> Option<(usize, usize)> {
+    if let Some(pair) = resolve_target_column(app) {
+        return Some(pair);
+    }
+    let tab = app.tabs.get(app.active_tab_idx)?;
+    if tab.lanes.is_empty() {
+        return None;
+    }
+    let l_idx = tab.last_active_lane_idx.min(tab.lanes.len() - 1);
+    if tab.lanes[l_idx].columns.is_empty() {
+        return None;
+    }
+    Some((l_idx, 0))
+}
+
+fn navigate_vertical(app: &mut FilerApp, delta: isize) {
+    let Some((l_idx, c_idx)) = resolve_or_default_column(app) else {
+        return;
+    };
+    let active_tab_idx = app.active_tab_idx;
+
+    let next_target: Option<(PathBuf, usize)> = (|| {
+        let tab = app.tabs.get_mut(active_tab_idx)?;
+        let lane = tab.lanes.get_mut(l_idx)?;
+        let col = lane.columns.get_mut(c_idx)?;
+        let sort_mode = col.sort_mode;
+        let sort_desc = col.sort_desc;
+        let filter_mode = col.filter_mode;
+        let sec = col.sections.first_mut()?;
+        let indices = sec.display_indices(sort_mode, sort_desc, filter_mode).to_vec();
+        if indices.is_empty() {
+            return None;
+        }
+
+        let current_idx = col.last_selected_idx.filter(|&i| i < indices.len());
+
+        let new_row = match current_idx {
+            Some(cur) => {
+                let next = (cur as isize + delta).clamp(0, (indices.len() - 1) as isize);
+                next as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    indices.len() - 1
+                }
+            }
+        };
+
+        let entry_idx = indices[new_row];
+        let path = sec.entries.get(entry_idx)?.path.clone();
+        col.last_selected_idx = Some(new_row);
+        Some((path, new_row))
+    })();
+
+    if let Some((path, _)) = next_target {
+        app.active_lane_idx = Some(l_idx);
+        app.active_col_idx = Some(c_idx);
+        app.select_entries(active_tab_idx, l_idx, c_idx, vec![path], false, false);
+    }
+}
+
+fn navigate_right(app: &mut FilerApp) {
+    let Some((l_idx, c_idx)) = resolve_or_default_column(app) else {
+        return;
+    };
+    let active_tab_idx = app.active_tab_idx;
+    let next_c = c_idx + 1;
+
+    let first_child: Option<PathBuf> = (|| {
+        let tab = app.tabs.get_mut(active_tab_idx)?;
+        let lane = tab.lanes.get_mut(l_idx)?;
+        let col = lane.columns.get_mut(next_c)?;
+        let sort_mode = col.sort_mode;
+        let sort_desc = col.sort_desc;
+        let filter_mode = col.filter_mode;
+        let sec = col.sections.first_mut()?;
+        let indices = sec.display_indices(sort_mode, sort_desc, filter_mode).to_vec();
+        let entry_idx = *indices.first()?;
+        col.last_selected_idx = Some(0);
+        Some(sec.entries.get(entry_idx)?.path.clone())
+    })();
+
+    let has_next_col = app
+        .tabs
+        .get(active_tab_idx)
+        .and_then(|t| t.lanes.get(l_idx))
+        .is_some_and(|l| next_c < l.columns.len());
+
+    if has_next_col {
+        app.active_lane_idx = Some(l_idx);
+        app.active_col_idx = Some(next_c);
+        if let Some(path) = first_child {
+            app.select_entries(active_tab_idx, l_idx, next_c, vec![path], false, false);
+        }
+    }
+}
+
+fn navigate_left(app: &mut FilerApp) {
+    let Some((l_idx, c_idx)) = resolve_or_default_column(app) else {
+        return;
+    };
+    if c_idx > 0 {
+        app.active_lane_idx = Some(l_idx);
+        app.active_col_idx = Some(c_idx - 1);
+    }
+}
+
+fn navigate_parent_dir(app: &mut FilerApp) {
+    let Some((l_idx, _)) = resolve_or_default_column(app) else {
+        return;
+    };
+    let parent = app
+        .tabs
+        .get(app.active_tab_idx)
+        .and_then(|t| t.lanes.get(l_idx))
+        .and_then(|l| PathBuf::from(&l.path_input).parent().map(PathBuf::from));
+    if let Some(p) = parent {
+        app.change_lane_path(l_idx, p);
+        app.active_lane_idx = Some(l_idx);
+        app.active_col_idx = Some(0);
+    }
+}
+
+fn clear_active_selection(app: &mut FilerApp) {
+    let Some((l_idx, c_idx)) = resolve_target_column(app) else {
+        return;
+    };
+    app.select_entries(app.active_tab_idx, l_idx, c_idx, Vec::new(), false, false);
 }
 
 #[cfg(test)]

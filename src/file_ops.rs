@@ -8,6 +8,7 @@ use tokio::runtime::Runtime;
 use crate::types::{
     AppMessage, ClipboardAction, ConflictResolution, DirEntry, FileMetaSummary,
 };
+use crate::undo::UndoRecord;
 
 /// 指定ディレクトリ内のエントリを同期列挙する（非同期ワーカーから呼び出す前提）
 pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
@@ -371,6 +372,8 @@ pub fn spawn_planned_transfer(
     rt.spawn(async move {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
+        let mut succeeded_pairs = Vec::new();
+        let mut created_copies = Vec::new();
 
         for (src, target) in pairs {
             if let Some(parent) = src.parent() {
@@ -379,18 +382,39 @@ pub fn spawn_planned_transfer(
             if let Some(parent) = target.parent() {
                 affected.insert(parent.to_path_buf());
             }
+            let target_existed = target.exists();
             let res = match action {
                 ClipboardAction::Copy => copy_to_exact_path(&src, &target),
                 ClipboardAction::Move => move_to_exact_path(&src, &target),
             };
-            if let Err(err) = res {
-                errors.push(err);
+            match res {
+                Ok(()) => match action {
+                    ClipboardAction::Move => succeeded_pairs.push((src, target)),
+                    ClipboardAction::Copy => {
+                        // 新規に作られた複製のみ Undo 対象（既存上書きの巻き戻しはしない）
+                        if !target_existed {
+                            created_copies.push(target);
+                        }
+                    }
+                },
+                Err(err) => errors.push(err),
             }
         }
+
+        let undo_record = match action {
+            ClipboardAction::Move if !succeeded_pairs.is_empty() => Some(UndoRecord::Move {
+                pairs: succeeded_pairs,
+            }),
+            ClipboardAction::Copy if !created_copies.is_empty() => Some(UndoRecord::Copy {
+                created: created_copies,
+            }),
+            _ => None,
+        };
 
         let _ = tx.send(AppMessage::FileOperationFinished {
             affected_dirs: affected.into_iter().collect(),
             errors,
+            undo_record,
         });
     });
 }
@@ -401,13 +425,18 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
         if let Some(parent) = from.parent() {
             affected.push(parent.to_path_buf());
         }
-        let errors = match rename_entry(&from, &to_name) {
-            Ok(_) => Vec::new(),
-            Err(e) => vec![e],
+        let (errors, undo_record) = match rename_entry(&from, &to_name) {
+            Ok(target) if target != from => (
+                Vec::new(),
+                Some(UndoRecord::Rename { from, to: target }),
+            ),
+            Ok(_) => (Vec::new(), None),
+            Err(e) => (vec![e], None),
         };
         let _ = tx.send(AppMessage::FileOperationFinished {
             affected_dirs: affected,
             errors,
+            undo_record,
         });
     });
 }
@@ -427,6 +456,7 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
         let _ = tx.send(AppMessage::FileOperationFinished {
             affected_dirs: affected.into_iter().collect(),
             errors,
+            undo_record: None,
         });
     });
 }
@@ -448,6 +478,7 @@ pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<P
         let _ = tx.send(AppMessage::FileOperationFinished {
             affected_dirs: affected.into_iter().collect(),
             errors,
+            undo_record: None,
         });
     });
 }
@@ -465,6 +496,7 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
         let _ = tx.send(AppMessage::FileOperationFinished {
             affected_dirs: affected,
             errors,
+            undo_record: None,
         });
     });
 }

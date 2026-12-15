@@ -16,6 +16,7 @@ use crate::types::{
     FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
 };
 use crate::ui;
+use crate::undo::{self, UndoStack};
 
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
@@ -47,6 +48,7 @@ pub struct FilerApp {
     pub last_errors: Vec<String>,
     pub pending_transfer: Option<PendingTransfer>,
     pub confirm_permanent_delete: Option<Vec<PathBuf>>,
+    pub undo_stack: UndoStack,
 
     // コマンドパレット
     pub palette_open: bool,
@@ -108,6 +110,7 @@ impl FilerApp {
             last_errors: Vec::new(),
             pending_transfer: None,
             confirm_permanent_delete: None,
+            undo_stack: UndoStack::default(),
             palette_open: false,
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
@@ -151,7 +154,7 @@ impl FilerApp {
         file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lane_id, path);
     }
 
-    fn reload_all_sections(&mut self) {
+    pub fn reload_all_sections(&mut self) {
         let mut loads = Vec::new();
         for tab in &self.tabs {
             for lane in &tab.lanes {
@@ -164,6 +167,17 @@ impl FilerApp {
         }
         for (lid, p) in loads {
             self.load_directory_for_section(lid, p);
+        }
+    }
+
+    pub fn force_refresh_all(&mut self) {
+        self.preview_cache.invalidate();
+        self.reload_all_sections();
+    }
+
+    pub fn trigger_undo(&mut self) {
+        if let Some(record) = self.undo_stack.pop() {
+            undo::spawn_undo(&self.rt, self.tx.clone(), record);
         }
     }
 
@@ -404,9 +418,13 @@ impl FilerApp {
                 AppMessage::FileOperationFinished {
                     affected_dirs,
                     errors,
+                    undo_record,
                 } => {
                     if !errors.is_empty() {
                         self.last_errors = errors;
+                    }
+                    if let Some(rec) = undo_record {
+                        self.undo_stack.push(rec);
                     }
                     self.preview_cache.invalidate();
                     self.reload_affected_sections(&affected_dirs);

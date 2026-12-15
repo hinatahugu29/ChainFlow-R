@@ -4,6 +4,59 @@ use std::path::PathBuf;
 
 use crate::types::{DirEntry, FilterMode, SortMode, ViewMode};
 
+/// 大文字・小文字を区別しない自然順比較（例: `file2` < `file10`）
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_num = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_num.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_num = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_num.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+
+                let a_trim = a_num.trim_start_matches('0');
+                let b_trim = b_num.trim_start_matches('0');
+                let num_ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| a_num.len().cmp(&b_num.len()));
+                if num_ord != Ordering::Equal {
+                    return num_ord;
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ac = ai.next().unwrap();
+                let bc = bi.next().unwrap();
+                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 pub struct Section {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
@@ -78,29 +131,25 @@ impl Section {
                 };
             }
             let res = match sort_mode {
-                SortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortMode::Name => natural_cmp(&a.name, &b.name),
                 SortMode::Extension => {
                     let a_ext = a
                         .path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
+                        .unwrap_or("");
                     let b_ext = b
                         .path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    a_ext
-                        .cmp(&b_ext)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        .unwrap_or("");
+                    natural_cmp(a_ext, b_ext).then_with(|| natural_cmp(&a.name, &b.name))
                 }
                 SortMode::Date => a
                     .modified_ts
                     .cmp(&b.modified_ts)
                     .then_with(|| a.modified.cmp(&b.modified))
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    .then_with(|| natural_cmp(&a.name, &b.name)),
             };
             if sort_desc {
                 res.reverse()
@@ -262,6 +311,16 @@ mod tests {
             .map(|&i| sec.entries[i].name.as_str())
             .collect();
         assert_eq!(names_desc, vec!["a.rs", "b.txt"]);
+    }
+
+    #[test]
+    fn natural_sort_orders_numeric_segments_naturally() {
+        let mut names = vec!["file10.txt", "file2.txt", "File1.txt", "file20.txt", "file03.txt"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec!["File1.txt", "file2.txt", "file03.txt", "file10.txt", "file20.txt"]
+        );
     }
 
     #[test]

@@ -173,6 +173,8 @@ pub enum FileOpAction {
     Reveal(PathBuf),
 }
 
+use crate::undo::UndoRecord;
+
 #[derive(Debug)]
 pub enum AppMessage {
     DirectoryLoaded {
@@ -183,5 +185,6 @@ pub enum AppMessage {
     FileOperationFinished {
         affected_dirs: Vec<PathBuf>,
         errors: Vec<String>,
+        undo_record: Option<UndoRecord>,
     },
 }

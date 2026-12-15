@@ -8,3 +8,4 @@ pub mod session;
 pub mod shortcuts;
 pub mod types;
 pub mod ui;
+pub mod undo;
