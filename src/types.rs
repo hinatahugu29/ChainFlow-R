@@ -123,13 +123,49 @@ pub enum PaletteMode {
     Search,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConflictResolution {
+    Overwrite,
+    OverwriteIfNewer,
+    Skip,
+    Rename,
+    CancelAll,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileMetaSummary {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+    pub modified_ts: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictPrompt {
+    pub src: FileMetaSummary,
+    pub dst: FileMetaSummary,
+    pub apply_to_all: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingTransfer {
+    pub remaining: std::collections::VecDeque<PathBuf>,
+    pub dest_dir: PathBuf,
+    pub action: ClipboardAction,
+    pub apply_all: Option<ConflictResolution>,
+    pub planned_pairs: Vec<(PathBuf, PathBuf)>,
+    pub active_conflict: Option<ConflictPrompt>,
+}
+
 #[derive(Clone, Debug)]
 pub enum FileOpAction {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
     Paste(PathBuf),
     Rename(PathBuf, String),
-    DeleteFromDisk(Vec<PathBuf>),
+    DeleteToTrash(Vec<PathBuf>),
+    DeletePermanently(Vec<PathBuf>),
     MoveTo(Vec<PathBuf>, PathBuf),
     CopyTo(Vec<PathBuf>, PathBuf),
     CreateEntry { is_dir: bool, target: PathBuf },

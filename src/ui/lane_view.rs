@@ -404,7 +404,7 @@ pub fn show_central_lanes(
                                                                                                                     app.renaming_path = Some((entry.path.clone(), entry.name.clone()));
                                                                                                                     ui.close_menu();
                                                                                                                 }
-                                                                                                                if ui.button("🗑 削除 (Del)").clicked() {
+                                                                                                                if ui.button("🗑 ゴミ箱へ移動 (Del)").clicked() {
                                                                                                                     let del_paths = if is_selected {
                                                                                                                         lane.selected_paths
                                                                                                                             .get(col_idx)
@@ -413,7 +413,19 @@ pub fn show_central_lanes(
                                                                                                                     } else {
                                                                                                                         vec![entry.path.clone()]
                                                                                                                     };
-                                                                                                                    actions.deferred_file_op = Some(FileOpAction::DeleteFromDisk(del_paths));
+                                                                                                                    actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(del_paths));
+                                                                                                                    ui.close_menu();
+                                                                                                                }
+                                                                                                                if ui.button("⚠ 完全に削除 (Shift+Del)").clicked() {
+                                                                                                                    let del_paths = if is_selected {
+                                                                                                                        lane.selected_paths
+                                                                                                                            .get(col_idx)
+                                                                                                                            .map(|s| s.iter().cloned().collect())
+                                                                                                                            .unwrap_or_else(|| vec![entry.path.clone()])
+                                                                                                                    } else {
+                                                                                                                        vec![entry.path.clone()]
+                                                                                                                    };
+                                                                                                                    actions.deferred_file_op = Some(FileOpAction::DeletePermanently(del_paths));
                                                                                                                     ui.close_menu();
                                                                                                                 }
                                                                                                             });

@@ -1,5 +1,5 @@
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use crate::preview::PreviewCache;
 use crate::session;
 use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameActions};
 use crate::types::{
-    AppMessage, Clipboard, ClipboardAction, FileOpAction, FileTheme, PaletteMode,
-    QuickAccessConfig, QuickAccessItem,
+    AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution, FileOpAction,
+    FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
 };
 use crate::ui;
 
@@ -45,6 +45,8 @@ pub struct FilerApp {
     pub clipboard: Option<Clipboard>,
     pub renaming_path: Option<(PathBuf, String)>,
     pub last_errors: Vec<String>,
+    pub pending_transfer: Option<PendingTransfer>,
+    pub confirm_permanent_delete: Option<Vec<PathBuf>>,
 
     // コマンドパレット
     pub palette_open: bool,
@@ -104,6 +106,8 @@ impl FilerApp {
             clipboard: None,
             renaming_path: None,
             last_errors: Vec::new(),
+            pending_transfer: None,
+            confirm_permanent_delete: None,
             palette_open: false,
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
@@ -412,6 +416,99 @@ impl FilerApp {
         }
     }
 
+    pub fn has_modal_dialog(&self) -> bool {
+        self.pending_transfer
+            .as_ref()
+            .is_some_and(|p| p.active_conflict.is_some())
+            || self.confirm_permanent_delete.is_some()
+    }
+
+    pub fn execute_permanent_delete(&mut self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            file_ops::spawn_permanent_delete(&self.rt, self.tx.clone(), paths);
+        }
+    }
+
+    pub fn start_transfer(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, action: ClipboardAction) {
+        if paths.is_empty() {
+            return;
+        }
+        self.pending_transfer = Some(PendingTransfer {
+            remaining: VecDeque::from(paths),
+            dest_dir,
+            action,
+            apply_all: None,
+            planned_pairs: Vec::new(),
+            active_conflict: None,
+        });
+        self.advance_pending_transfer();
+    }
+
+    pub fn resolve_active_conflict(&mut self, resolution: ConflictResolution, apply_all: bool) {
+        let Some(pending) = self.pending_transfer.as_mut() else {
+            return;
+        };
+        if resolution == ConflictResolution::CancelAll {
+            self.pending_transfer = None;
+            return;
+        }
+        if apply_all {
+            pending.apply_all = Some(resolution);
+        }
+        if let Some(conflict) = pending.active_conflict.take() {
+            if let Some(target) = file_ops::resolve_conflict_target(
+                &conflict.src.path,
+                &conflict.dst.path,
+                resolution,
+            ) {
+                pending.planned_pairs.push((conflict.src.path, target));
+            }
+        }
+        self.advance_pending_transfer();
+    }
+
+    fn advance_pending_transfer(&mut self) {
+        let mut finished: Option<(Vec<(PathBuf, PathBuf)>, ClipboardAction)> = None;
+
+        if let Some(pending) = self.pending_transfer.as_mut() {
+            while let Some(src) = pending.remaining.pop_front() {
+                let Some(name) = src.file_name() else {
+                    continue;
+                };
+                let default_target = pending.dest_dir.join(name);
+                if src == default_target {
+                    continue;
+                }
+                if default_target.exists() {
+                    if let Some(res) = pending.apply_all {
+                        if let Some(target) =
+                            file_ops::resolve_conflict_target(&src, &default_target, res)
+                        {
+                            pending.planned_pairs.push((src, target));
+                        }
+                    } else {
+                        pending.active_conflict = Some(ConflictPrompt {
+                            src: file_ops::summarize_path_meta(&src),
+                            dst: file_ops::summarize_path_meta(&default_target),
+                            apply_to_all: false,
+                        });
+                        return;
+                    }
+                } else {
+                    pending.planned_pairs.push((src, default_target));
+                }
+            }
+            finished = Some((std::mem::take(&mut pending.planned_pairs), pending.action));
+        }
+
+        if let Some((pairs, action)) = finished {
+            self.pending_transfer = None;
+            if !pairs.is_empty() {
+                file_ops::spawn_planned_transfer(&self.rt, self.tx.clone(), pairs, action);
+            }
+        }
+    }
+
     fn execute_file_op(&mut self, op: FileOpAction) {
         match op {
             FileOpAction::Copy(paths) => {
@@ -432,7 +529,7 @@ impl FilerApp {
                     let is_move = cb.action == ClipboardAction::Move;
                     let paths = cb.paths.clone();
                     let action = cb.action;
-                    file_ops::spawn_transfer(&self.rt, self.tx.clone(), paths, dest, action);
+                    self.start_transfer(paths, dest, action);
                     if is_move {
                         self.clipboard = None;
                     }
@@ -441,28 +538,21 @@ impl FilerApp {
             FileOpAction::Rename(path, name) => {
                 file_ops::spawn_rename(&self.rt, self.tx.clone(), path, name);
             }
-            FileOpAction::DeleteFromDisk(paths) => {
+            FileOpAction::DeleteToTrash(paths) => {
                 if !paths.is_empty() {
-                    file_ops::spawn_delete(&self.rt, self.tx.clone(), paths);
+                    file_ops::spawn_trash_delete(&self.rt, self.tx.clone(), paths);
+                }
+            }
+            FileOpAction::DeletePermanently(paths) => {
+                if !paths.is_empty() {
+                    self.confirm_permanent_delete = Some(paths);
                 }
             }
             FileOpAction::MoveTo(paths, dest) => {
-                file_ops::spawn_transfer(
-                    &self.rt,
-                    self.tx.clone(),
-                    paths,
-                    dest,
-                    ClipboardAction::Move,
-                );
+                self.start_transfer(paths, dest, ClipboardAction::Move);
             }
             FileOpAction::CopyTo(paths, dest) => {
-                file_ops::spawn_transfer(
-                    &self.rt,
-                    self.tx.clone(),
-                    paths,
-                    dest,
-                    ClipboardAction::Copy,
-                );
+                self.start_transfer(paths, dest, ClipboardAction::Copy);
             }
             FileOpAction::CreateEntry { is_dir, target } => {
                 file_ops::spawn_create(&self.rt, self.tx.clone(), is_dir, target);
@@ -510,6 +600,7 @@ impl eframe::App for FilerApp {
         );
         ui::palette::show_palette(self, ctx, &mut actions);
         ui::preview_panel::show_quick_look(self, ctx);
+        ui::dialogs::show_dialogs(self, ctx);
         ui::lane_view::show_drag_ghost(self, ctx);
 
         if let Some((l_idx, c_idx, delta)) = actions.deferred_column_resize.take() {

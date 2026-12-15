@@ -5,7 +5,9 @@ use std::sync::mpsc::Sender;
 use std::time::UNIX_EPOCH;
 use tokio::runtime::Runtime;
 
-use crate::types::{AppMessage, ClipboardAction, DirEntry};
+use crate::types::{
+    AppMessage, ClipboardAction, ConflictResolution, DirEntry, FileMetaSummary,
+};
 
 /// 指定ディレクトリ内のエントリを同期列挙する（非同期ワーカーから呼び出す前提）
 pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
@@ -46,6 +48,100 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
     }
 }
 
+pub fn summarize_path_meta(path: &Path) -> FileMetaSummary {
+    let metadata = std::fs::metadata(path).ok();
+    let is_dir = metadata
+        .as_ref()
+        .map(|m| m.is_dir())
+        .unwrap_or_else(|| path.is_dir());
+    let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let (modified, modified_ts) = metadata
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map(|t| {
+            let ts = t
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let dt: DateTime<Local> = t.into();
+            (dt.format("%Y/%m/%d %H:%M").to_string(), ts)
+        })
+        .unwrap_or_else(|| ("----/--/-- --:--".to_string(), 0));
+
+    FileMetaSummary {
+        path: path.to_path_buf(),
+        is_dir,
+        size,
+        modified,
+        modified_ts,
+    }
+}
+
+/// 同名衝突時に重複しない別名パス（`name (1).ext` 形式）を生成する
+pub fn generate_unique_path(target: &Path) -> PathBuf {
+    if !target.exists() {
+        return target.to_path_buf();
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let is_dir = target.is_dir();
+    let (stem, ext) = if is_dir {
+        (
+            target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("item")
+                .to_string(),
+            None,
+        )
+    } else {
+        (
+            target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string(),
+            target
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+        )
+    };
+
+    for idx in 1..=9999 {
+        let candidate_name = match &ext {
+            Some(e) => format!("{} ({}).{}", stem, idx, e),
+            None => format!("{} ({})", stem, idx),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{}_copy", stem))
+}
+
+/// 衝突解決方針に従って最終的な出力先パスを返す（スキップ時は `None`）
+pub fn resolve_conflict_target(
+    src: &Path,
+    default_target: &Path,
+    resolution: ConflictResolution,
+) -> Option<PathBuf> {
+    match resolution {
+        ConflictResolution::Overwrite => Some(default_target.to_path_buf()),
+        ConflictResolution::OverwriteIfNewer => {
+            let src_ts = summarize_path_meta(src).modified_ts;
+            let dst_ts = summarize_path_meta(default_target).modified_ts;
+            if src_ts > dst_ts {
+                Some(default_target.to_path_buf())
+            } else {
+                None
+            }
+        }
+        ConflictResolution::Skip | ConflictResolution::CancelAll => None,
+        ConflictResolution::Rename => Some(generate_unique_path(default_target)),
+    }
+}
+
 /// `dest_dir` が `src` 自身またはその子孫ディレクトリかどうかを判定する
 pub fn is_same_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     let norm_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
@@ -53,15 +149,15 @@ pub fn is_same_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     norm_dest == norm_src || norm_dest.starts_with(&norm_src)
 }
 
-pub fn copy_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
-    let name = src
-        .file_name()
-        .ok_or_else(|| format!("ファイル名を取得できません: {}", src.display()))?;
-    let target = dest_dir.join(name);
+/// 任意のターゲットパス（リネーム済み含む）へファイルまたはディレクトリをコピーする
+pub fn copy_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
     if src == target {
         return Ok(());
     }
-    if src.is_dir() && is_same_or_descendant(src, dest_dir) {
+    let dest_parent = target
+        .parent()
+        .ok_or_else(|| format!("出力先の親ディレクトリが不明です: {}", target.display()))?;
+    if src.is_dir() && is_same_or_descendant(src, dest_parent) {
         return Err(format!(
             "自分自身または子フォルダへコピーできません: {}",
             src.display()
@@ -69,41 +165,83 @@ pub fn copy_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
     }
 
     if src.is_dir() {
-        let mut options = fs_extra::dir::CopyOptions::new();
-        options.overwrite = true;
-        options.copy_inside = true;
-        fs_extra::dir::copy(src, dest_dir, &options)
-            .map(|_| ())
-            .map_err(|e| format!("フォルダコピー失敗 ({}): {}", src.display(), e))
+        copy_dir_recursive(src, target)
     } else {
-        std::fs::copy(src, &target)
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("出力先フォルダ作成失敗 ({}): {}", parent.display(), e))?;
+        }
+        std::fs::copy(src, target)
             .map(|_| ())
             .map_err(|e| format!("コピー失敗 ({}): {}", src.display(), e))
     }
 }
 
-pub fn move_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
-    let name = src
-        .file_name()
-        .ok_or_else(|| format!("ファイル名を取得できません: {}", src.display()))?;
-    let target = dest_dir.join(name);
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("フォルダ作成失敗 ({}): {}", dst.display(), e))?;
+    let read_dir = std::fs::read_dir(src)
+        .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
+
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("コピー失敗 ({}): {}", src_path.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// 任意のターゲットパスへ移動する（別ドライブ時はコピー後に元を削除）
+pub fn move_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
     if src == target {
         return Ok(());
     }
-    if src.is_dir() && is_same_or_descendant(src, dest_dir) {
+    let dest_parent = target
+        .parent()
+        .ok_or_else(|| format!("移動先の親ディレクトリが不明です: {}", target.display()))?;
+    if src.is_dir() && is_same_or_descendant(src, dest_parent) {
         return Err(format!(
             "自分自身または子フォルダへ移動できません: {}",
             src.display()
         ));
     }
 
-    if std::fs::rename(src, &target).is_ok() {
+    // 既存ターゲットがある場合は上書き前提のため先に整理する
+    if target.exists() && target != src {
+        if target.is_dir() {
+            let _ = std::fs::remove_dir_all(target);
+        } else {
+            let _ = std::fs::remove_file(target);
+        }
+    }
+
+    if std::fs::rename(src, target).is_ok() {
         return Ok(());
     }
 
-    // 異なるドライブ間など rename が失敗する場合はコピー後に元を削除する
-    copy_entry(src, dest_dir)?;
-    delete_entry(src).map_err(|e| format!("移動元の削除に失敗 ({}): {}", src.display(), e))
+    copy_to_exact_path(src, target)?;
+    delete_entry_permanently(src)
+        .map_err(|e| format!("移動元の削除に失敗 ({}): {}", src.display(), e))
+}
+
+pub fn copy_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| format!("ファイル名を取得できません: {}", src.display()))?;
+    copy_to_exact_path(src, &dest_dir.join(name))
+}
+
+pub fn move_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
+    let name = src
+        .file_name()
+        .ok_or_else(|| format!("ファイル名を取得できません: {}", src.display()))?;
+    move_to_exact_path(src, &dest_dir.join(name))
 }
 
 pub fn rename_entry(from: &Path, to_name: &str) -> Result<PathBuf, String> {
@@ -118,13 +256,76 @@ pub fn rename_entry(from: &Path, to_name: &str) -> Result<PathBuf, String> {
     if from == target {
         return Ok(target);
     }
+    if target.exists() {
+        return Err(format!("同名の項目が既に存在します: {}", trimmed));
+    }
     std::fs::rename(from, &target)
         .map(|_| target)
         .map_err(|e| format!("リネーム失敗 ({}): {}", from.display(), e))
 }
 
-/// 削除処理の単一エントリポイント（将来フェーズでゴミ箱対応へ差し替える）
-pub fn delete_entry(path: &Path) -> Result<(), String> {
+/// Windows ゴミ箱へ移動する（`SHFileOperationW` + `FOF_ALLOWUNDO`）。
+/// ゴミ箱に入らない場合は OS の警告ダイアログを表示する（`FOF_WANTNUKEWARNING`）。
+#[cfg(windows)]
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING,
+        FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut buffer: Vec<u16> = Vec::new();
+    for path in paths {
+        // SHFileOperationW は絶対パスを推奨
+        let abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        };
+        buffer.extend(abs.as_os_str().encode_wide());
+        buffer.push(0);
+    }
+    buffer.push(0); // ダブルヌル終端
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(buffer.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    let ret = unsafe { SHFileOperationW(&mut op) };
+    if ret != 0 {
+        return Err(format!("ゴミ箱への移動に失敗しました (error code: {})", ret));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("ゴミ箱への移動がキャンセルされました。".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        delete_entry_permanently(p)?;
+    }
+    Ok(())
+}
+
+/// ゴミ箱を経由しない完全削除（Shift+Delete 等で明示確認後に呼び出す）
+pub fn delete_entry_permanently(path: &Path) -> Result<(), String> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)
             .map_err(|e| format!("フォルダ削除失敗 ({}): {}", path.display(), e))
@@ -161,25 +362,26 @@ pub fn spawn_load_directory(
     });
 }
 
-pub fn spawn_transfer(
+pub fn spawn_planned_transfer(
     rt: &Runtime,
     tx: Sender<AppMessage>,
-    paths: Vec<PathBuf>,
-    dest: PathBuf,
+    pairs: Vec<(PathBuf, PathBuf)>,
     action: ClipboardAction,
 ) {
     rt.spawn(async move {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
-        affected.insert(dest.clone());
 
-        for path in paths {
-            if let Some(parent) = path.parent() {
+        for (src, target) in pairs {
+            if let Some(parent) = src.parent() {
+                affected.insert(parent.to_path_buf());
+            }
+            if let Some(parent) = target.parent() {
                 affected.insert(parent.to_path_buf());
             }
             let res = match action {
-                ClipboardAction::Copy => copy_entry(&path, &dest),
-                ClipboardAction::Move => move_entry(&path, &dest),
+                ClipboardAction::Copy => copy_to_exact_path(&src, &target),
+                ClipboardAction::Move => move_to_exact_path(&src, &target),
             };
             if let Err(err) = res {
                 errors.push(err);
@@ -210,7 +412,26 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
     });
 }
 
-pub fn spawn_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
+pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
+    rt.spawn(async move {
+        let affected: HashSet<PathBuf> = paths
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+
+        let errors = match move_to_trash(&paths) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![e],
+        };
+
+        let _ = tx.send(AppMessage::FileOperationFinished {
+            affected_dirs: affected.into_iter().collect(),
+            errors,
+        });
+    });
+}
+
+pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
     rt.spawn(async move {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
@@ -219,7 +440,7 @@ pub fn spawn_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
             if let Some(parent) = path.parent() {
                 affected.insert(parent.to_path_buf());
             }
-            if let Err(e) = delete_entry(&path) {
+            if let Err(e) = delete_entry_permanently(&path) {
                 errors.push(e);
             }
         }
@@ -290,22 +511,18 @@ mod tests {
         create_entry(false, &file_a).unwrap();
         std::fs::write(&file_a, "hello").unwrap();
 
-        // Copy
         copy_entry(&file_a, &dst_dir).unwrap();
         assert!(dst_dir.join("a.txt").exists());
 
-        // Rename
         let renamed = rename_entry(&dst_dir.join("a.txt"), "b.txt").unwrap();
         assert!(renamed.exists());
         assert!(!dst_dir.join("a.txt").exists());
 
-        // Move
         move_entry(&renamed, &src_dir).unwrap();
         assert!(src_dir.join("b.txt").exists());
         assert!(!renamed.exists());
 
-        // Delete
-        delete_entry(&src_dir.join("b.txt")).unwrap();
+        delete_entry_permanently(&src_dir.join("b.txt")).unwrap();
         assert!(!src_dir.join("b.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -333,5 +550,47 @@ mod tests {
         assert!(rename_entry(&p, "   ").is_err());
         assert!(rename_entry(&p, "sub\\name.txt").is_err());
         assert!(rename_entry(&p, "sub/name.txt").is_err());
+    }
+
+    #[test]
+    fn generate_unique_path_creates_numbered_suffix() {
+        let root = make_temp_dir("unique");
+        let f = root.join("report.txt");
+        std::fs::write(&f, "v0").unwrap();
+
+        let c1 = generate_unique_path(&f);
+        assert_eq!(c1.file_name().unwrap().to_str().unwrap(), "report (1).txt");
+
+        std::fs::write(&c1, "v1").unwrap();
+        let c2 = generate_unique_path(&f);
+        assert_eq!(c2.file_name().unwrap().to_str().unwrap(), "report (2).txt");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_conflict_target_handles_strategies() {
+        let root = make_temp_dir("conflict");
+        let src = root.join("src.txt");
+        let dst = root.join("dst.txt");
+        std::fs::write(&src, "new").unwrap();
+        std::fs::write(&dst, "old").unwrap();
+
+        assert_eq!(
+            resolve_conflict_target(&src, &dst, ConflictResolution::Overwrite),
+            Some(dst.clone())
+        );
+        assert_eq!(
+            resolve_conflict_target(&src, &dst, ConflictResolution::Skip),
+            None
+        );
+        assert_eq!(
+            resolve_conflict_target(&src, &dst, ConflictResolution::CancelAll),
+            None
+        );
+        let renamed = resolve_conflict_target(&src, &dst, ConflictResolution::Rename).unwrap();
+        assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "dst (1).txt");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

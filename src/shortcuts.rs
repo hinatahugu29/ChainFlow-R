@@ -164,8 +164,12 @@ pub fn handle_global_shortcuts(
         app.mark_session_dirty();
     }
 
-    // パレット表示中・リネーム中・テキスト入力フォーカス中はファイル操作・単一キーを抑制
-    if app.palette_open || app.renaming_path.is_some() || ctx.wants_keyboard_input() {
+    // モーダルダイアログ・パレット・リネーム・テキスト入力中はファイル操作・単一キーを抑制
+    if app.has_modal_dialog()
+        || app.palette_open
+        || app.renaming_path.is_some()
+        || ctx.wants_keyboard_input()
+    {
         return;
     }
 
@@ -214,7 +218,11 @@ pub fn handle_global_shortcuts(
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             let paths = collect_selected_paths(app, l_idx, c_idx);
             if !paths.is_empty() {
-                actions.deferred_file_op = Some(FileOpAction::DeleteFromDisk(paths));
+                if ctx.input(|i| i.modifiers.shift) {
+                    actions.deferred_file_op = Some(FileOpAction::DeletePermanently(paths));
+                } else {
+                    actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(paths));
+                }
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {

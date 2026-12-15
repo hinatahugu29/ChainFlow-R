@@ -1,3 +1,4 @@
+pub mod dialogs;
 pub mod lane_view;
 pub mod minimap;
 pub mod palette;

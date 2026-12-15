@@ -134,7 +134,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                     "delete" => {
                                         if !selected_paths.is_empty() {
                                             execute_op =
-                                                Some(FileOpAction::DeleteFromDisk(selected_paths));
+                                                Some(FileOpAction::DeleteToTrash(selected_paths));
                                         }
                                         close_palette = true;
                                     }
