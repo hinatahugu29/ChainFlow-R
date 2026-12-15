@@ -5,6 +5,7 @@ pub mod lane;
 pub mod preview;
 pub mod search;
 pub mod session;
+pub mod shortcut_lnk;
 pub mod shortcuts;
 pub mod types;
 pub mod ui;

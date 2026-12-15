@@ -12,6 +12,18 @@ pub struct DirEntry {
     pub size: u64,
     pub modified: String,
     pub modified_ts: i64,
+    /// `.lnk` ショートカットが実在フォルダを指す場合の解決先パス
+    pub resolved_dir_target: Option<PathBuf>,
+}
+
+impl DirEntry {
+    pub fn is_dir_like(&self) -> bool {
+        self.is_dir || self.resolved_dir_target.is_some()
+    }
+
+    pub fn browse_path(&self) -> &std::path::Path {
+        self.resolved_dir_target.as_deref().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -98,6 +110,8 @@ pub struct TabSession {
     pub lanes: Vec<LaneSession>,
     pub scroll_offset: f32,
     pub last_active_lane_idx: usize,
+    #[serde(default)]
+    pub bucket: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -113,8 +113,8 @@ impl Section {
             .enumerate()
             .filter(|(_, e)| match filter_mode {
                 FilterMode::All => true,
-                FilterMode::FoldersOnly => e.is_dir,
-                FilterMode::FilesOnly => !e.is_dir,
+                FilterMode::FoldersOnly => e.is_dir_like(),
+                FilterMode::FilesOnly => !e.is_dir_like(),
             })
             .map(|(i, _)| i)
             .collect();
@@ -123,8 +123,8 @@ impl Section {
         indices.sort_by(|&ai, &bi| {
             let a = &entries[ai];
             let b = &entries[bi];
-            if a.is_dir != b.is_dir {
-                return if a.is_dir {
+            if a.is_dir_like() != b.is_dir_like() {
+                return if a.is_dir_like() {
                     Ordering::Less
                 } else {
                     Ordering::Greater
@@ -232,6 +232,7 @@ pub struct Tab {
     pub lanes: Vec<Lane>,
     pub scroll_offset: f32,
     pub last_active_lane_idx: usize,
+    pub bucket: Vec<PathBuf>,
 }
 
 impl Tab {
@@ -245,7 +246,23 @@ impl Tab {
             lanes: vec![lane],
             scroll_offset: 0.0,
             last_active_lane_idx: 0,
+            bucket: Vec::new(),
         }
+    }
+
+    /// BUCKET にパスを追加または解除する。追加時は `true`、解除時は `false` を返す。
+    pub fn toggle_bucket(&mut self, path: PathBuf) -> bool {
+        if let Some(pos) = self.bucket.iter().position(|p| p == &path) {
+            self.bucket.remove(pos);
+            false
+        } else {
+            self.bucket.push(path);
+            true
+        }
+    }
+
+    pub fn is_in_bucket(&self, path: &std::path::Path) -> bool {
+        self.bucket.iter().any(|p| p.as_path() == path)
     }
 
     pub fn update_name(&mut self) {
@@ -284,6 +301,7 @@ mod tests {
             size: 100,
             modified: "2026/01/01 00:00".to_string(),
             modified_ts: ts,
+            resolved_dir_target: None,
         }
     }
 
@@ -321,6 +339,21 @@ mod tests {
             names,
             vec!["File1.txt", "file2.txt", "file03.txt", "file10.txt", "file20.txt"]
         );
+    }
+
+    #[test]
+    fn tab_bucket_toggle_adds_and_removes() {
+        let mut next_id = 0;
+        let mut tab = Tab::new("Work".to_string(), PathBuf::from("C:\\Work"), &mut next_id);
+        let p = PathBuf::from("C:\\Work\\a.txt");
+
+        assert!(tab.toggle_bucket(p.clone()));
+        assert!(tab.is_in_bucket(&p));
+        assert_eq!(tab.bucket.len(), 1);
+
+        assert!(!tab.toggle_bucket(p.clone()));
+        assert!(!tab.is_in_bucket(&p));
+        assert!(tab.bucket.is_empty());
     }
 
     #[test]

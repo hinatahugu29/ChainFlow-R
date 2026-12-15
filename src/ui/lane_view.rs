@@ -84,9 +84,12 @@ pub fn show_central_lanes(
         let scroll_output = egui::ScrollArea::vertical()
             .vertical_scroll_offset(scroll_offset)
             .show(ui, |ui| {
+                let mut bucket_toggle_path: Option<PathBuf> = None;
                 let Some(tab) = app.tabs.get_mut(active_tab_idx) else {
                     return;
                 };
+                let bucket_snapshot: std::collections::HashSet<PathBuf> =
+                    tab.bucket.iter().cloned().collect();
 
                 for (lane_idx, lane) in tab.lanes.iter_mut().enumerate() {
                     let is_lane_hovered = prev_hovered_lane == Some(lane_idx);
@@ -302,10 +305,12 @@ pub fn show_central_lanes(
                                                                                                         );
                                                                                                         let icon_color = if entry.is_dir {
                                                                                                             egui::Color32::from_rgb(200, 200, 100)
+                                                                                                        } else if entry.resolved_dir_target.is_some() {
+                                                                                                            egui::Color32::from_rgb(100, 210, 255)
                                                                                                         } else {
                                                                                                             get_extension_color(&theme_snapshot, &entry.name)
                                                                                                         };
-                                                                                                        if entry.is_dir {
+                                                                                                        if entry.is_dir_like() {
                                                                                                             paint_dir_icon(ui, icon_rect, icon_color);
                                                                                                         } else {
                                                                                                             paint_file_icon(ui, icon_rect, icon_color);
@@ -343,47 +348,72 @@ pub fn show_central_lanes(
                                                                                                         }
 
                                                                                                         if !is_renaming {
-                                                                                                            let mut resp = ui.selectable_label(is_selected, &entry.name);
+                                                                                                            let in_bucket = bucket_snapshot.contains(&entry.path);
+                                                                                                            let display_label = match (in_bucket, entry.resolved_dir_target.is_some()) {
+                                                                                                                (true, true) => format!("🧺🔗 {}", entry.name),
+                                                                                                                (true, false) => format!("🧺 {}", entry.name),
+                                                                                                                (false, true) => format!("🔗 {}", entry.name),
+                                                                                                                (false, false) => entry.name.clone(),
+                                                                                                            };
+                                                                                                            let mut resp = ui.selectable_label(is_selected, &display_label);
                                                                                                             resp = ui.interact(
                                                                                                                 resp.rect,
                                                                                                                 resp.id,
                                                                                                                 egui::Sense::click_and_drag(),
                                                                                                             );
                                                                                                             if resp.clicked() {
-                                                                                                                app.active_lane_idx = Some(lane_idx);
-                                                                                                                app.active_col_idx = Some(col_idx);
-                                                                                                                let multi = ui.input(|inp| inp.modifiers.command || inp.modifiers.ctrl);
-                                                                                                                let shift = ui.input(|inp| inp.modifiers.shift);
-                                                                                                                if shift {
-                                                                                                                    if let Some(start) = column.last_selected_idx {
-                                                                                                                        let range = if start < i { start..=i } else { i..=start };
-                                                                                                                        let paths: Vec<_> = range
-                                                                                                                            .filter_map(|row_i| {
-                                                                                                                                display_indices
-                                                                                                                                    .get(row_i)
-                                                                                                                                    .and_then(|&ei| section.entries.get(ei))
-                                                                                                                                    .map(|e| e.path.clone())
-                                                                                                                            })
-                                                                                                                            .collect();
-                                                                                                                        app.next_selection = Some((active_tab_idx, lane_idx, col_idx, paths, multi, false));
+                                                                                                                if ui.input(|inp| inp.modifiers.alt) {
+                                                                                                                    bucket_toggle_path = Some(entry.path.clone());
+                                                                                                                } else {
+                                                                                                                    app.active_lane_idx = Some(lane_idx);
+                                                                                                                    app.active_col_idx = Some(col_idx);
+                                                                                                                    let multi = ui.input(|inp| inp.modifiers.command || inp.modifiers.ctrl);
+                                                                                                                    let shift = ui.input(|inp| inp.modifiers.shift);
+                                                                                                                    if shift {
+                                                                                                                        if let Some(start) = column.last_selected_idx {
+                                                                                                                            let range = if start < i { start..=i } else { i..=start };
+                                                                                                                            let paths: Vec<_> = range
+                                                                                                                                .filter_map(|row_i| {
+                                                                                                                                    display_indices
+                                                                                                                                        .get(row_i)
+                                                                                                                                        .and_then(|&ei| section.entries.get(ei))
+                                                                                                                                        .map(|e| e.path.clone())
+                                                                                                                                })
+                                                                                                                                .collect();
+                                                                                                                            app.next_selection = Some((active_tab_idx, lane_idx, col_idx, paths, multi, false));
+                                                                                                                        } else {
+                                                                                                                            app.next_selection = Some((active_tab_idx, lane_idx, col_idx, vec![entry.path.clone()], multi, true));
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         app.next_selection = Some((active_tab_idx, lane_idx, col_idx, vec![entry.path.clone()], multi, true));
                                                                                                                     }
-                                                                                                                } else {
-                                                                                                                    app.next_selection = Some((active_tab_idx, lane_idx, col_idx, vec![entry.path.clone()], multi, true));
+                                                                                                                    column.last_selected_idx = Some(i);
                                                                                                                 }
-                                                                                                                column.last_selected_idx = Some(i);
                                                                                                             }
 
-                                                                                                            if resp.double_clicked() && !entry.is_dir {
-                                                                                                                actions.deferred_file_op = Some(FileOpAction::Open(entry.path.clone()));
+                                                                                                            if resp.double_clicked() {
+                                                                                                                if let Some(target_dir) = &entry.resolved_dir_target {
+                                                                                                                    app.next_path_change = Some((lane_idx, target_dir.clone()));
+                                                                                                                } else if !entry.is_dir {
+                                                                                                                    actions.deferred_file_op = Some(FileOpAction::Open(entry.path.clone()));
+                                                                                                                }
                                                                                                             }
 
                                                                                                             resp.context_menu(|ui| {
-                                                                                                                if !entry.is_dir
+                                                                                                                if !entry.is_dir_like()
                                                                                                                     && ui.button("🚀 開く (Enter)").clicked()
                                                                                                                 {
                                                                                                                     actions.deferred_file_op = Some(FileOpAction::Open(entry.path.clone()));
+                                                                                                                    ui.close_menu();
+                                                                                                                }
+                                                                                                                if let Some(target_dir) = &entry.resolved_dir_target {
+                                                                                                                    if ui.button("🔗 リンク先フォルダへ移動").clicked() {
+                                                                                                                        app.next_path_change = Some((lane_idx, target_dir.clone()));
+                                                                                                                        ui.close_menu();
+                                                                                                                    }
+                                                                                                                }
+                                                                                                                if ui.button(if in_bucket { "🧺 BUCKET から外す (Alt+Click)" } else { "🧺 BUCKET に追加 (Alt+Click)" }).clicked() {
+                                                                                                                    bucket_toggle_path = Some(entry.path.clone());
                                                                                                                     ui.close_menu();
                                                                                                                 }
                                                                                                                 if ui.button("🔍 エクスプローラーで表示").clicked() {
@@ -656,6 +686,11 @@ pub fn show_central_lanes(
                         });
                     });
                     ui.add_space(8.0);
+                }
+
+                if let Some(p) = bucket_toggle_path {
+                    tab.toggle_bucket(p);
+                    session_dirty = true;
                 }
             });
 

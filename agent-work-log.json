@@ -231,5 +231,36 @@
     "uploaded_images": [],
     "notes": "P2完了。次マイルストーンはP3（BUCKET機能と.lnk透過展開）。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T00:34:00+09:00",
+    "user_request_summary": "P3としてタブ独立・セッション永続化対応のBUCKET機能（Alt+Click収集・サイドバー常設・一括コピー/移動）と、Windows .lnk フォルダショートカットの透過展開を実装・テスト・コミット。",
+    "task_summary": "P3実装: BUCKET機能および.lnk透過的フォルダショートカット展開",
+    "ai_interpretation": "つまり、Python版ChainFlowFilerの中核的な差別化機能である「フォルダ横断の一時収集カゴ（BUCKET）」と「ショートカット先フォルダを実体フォルダ同等にミラー展開できる機能」をRust版へ移植したいということですね。",
+    "status": "completed",
+    "duration_minutes": 4,
+    "files_changed": [
+      "Cargo.toml",
+      "Cargo.lock",
+      "src/shortcut_lnk.rs",
+      "src/lib.rs",
+      "src/types.rs",
+      "src/lane.rs",
+      "src/session.rs",
+      "src/file_ops.rs",
+      "src/app.rs",
+      "src/ui/sidebar.rs",
+      "src/ui/lane_view.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "src/shortcut_lnk.rs を新規作成し、Windows COM IShellLinkW/IPersistFile による .lnk ターゲット解決を実装",
+      "DirEntry に resolved_dir_target を追加し、.lnk フォルダのミラー展開・ダブルクリック移動・フォルダグループ扱いに対応",
+      "Tab に bucket を追加し、Alt+Click トグル、サイドバーの BUCKET(N) 表示・一括コピー/移動・ダブルクリック移動・セッション永続化を実装",
+      "BUCKET および .lnk 関連の単体テストを追加し、Clippy警告ゼロ・21テスト全パスを確認"
+    ],
+    "uploaded_images": [],
+    "notes": "P3完了。P5用のWin32_Graphics_Dwm featureも先取り追加済み。次マイルストーンはP4。",
+    "artifacts": []
   }
 ]

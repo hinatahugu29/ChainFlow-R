@@ -1,11 +1,16 @@
 use eframe::egui;
+use std::path::PathBuf;
 
 use crate::app::FilerApp;
-use crate::types::QuickAccessItem;
+use crate::types::{ClipboardAction, QuickAccessItem};
 
 pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
-    let mut qa_action = None;
+    let mut qa_action: Option<PathBuf> = None;
     let mut fav_changed = false;
+    let mut bucket_remove_idx: Option<usize> = None;
+    let mut bucket_clear = false;
+    let mut bucket_transfer: Option<ClipboardAction> = None;
+    let active_tab_idx = app.active_tab_idx;
 
     egui::SidePanel::left("quick_access")
         .resizable(true)
@@ -172,6 +177,97 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                         qa_action = Some(drive.clone());
                     }
                 }
+
+                // BUCKET セクション（タブ独立・セッション永続化）
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let bucket_items: Vec<PathBuf> = app
+                    .tabs
+                    .get(active_tab_idx)
+                    .map(|t| t.bucket.clone())
+                    .unwrap_or_default();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("🧺 BUCKET ({})", bucket_items.len()))
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(240, 180, 80)),
+                    );
+                    if !bucket_items.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("クリア").clicked() {
+                                bucket_clear = true;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(2.0);
+
+                if bucket_items.is_empty() {
+                    ui.label(
+                        egui::RichText::new("  (Alt+Click で収集)")
+                            .weak()
+                            .italics(),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("📋 コピー")
+                            .on_hover_text("アクティブフォルダへ一括コピー")
+                            .clicked()
+                        {
+                            bucket_transfer = Some(ClipboardAction::Copy);
+                        }
+                        if ui
+                            .small_button("📦 移動")
+                            .on_hover_text("アクティブフォルダへ一括移動")
+                            .clicked()
+                        {
+                            bucket_transfer = Some(ClipboardAction::Move);
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    for (idx, path) in bucket_items.iter().enumerate() {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("(不明)");
+                        let parent_hint = path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let icon = if path.is_dir() { "📁" } else { "📄" };
+                        let resp = ui
+                            .selectable_label(false, format!("{} {}", icon, name))
+                            .on_hover_text(path.to_string_lossy());
+                        if !parent_hint.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("    ↳ {}", parent_hint))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        if resp.double_clicked() {
+                            let nav = if path.is_dir() {
+                                path.clone()
+                            } else {
+                                path.parent().map(PathBuf::from).unwrap_or_else(|| path.clone())
+                            };
+                            qa_action = Some(nav);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("🗑 BUCKET から外す").clicked() {
+                                bucket_remove_idx = Some(idx);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                }
             });
         });
 
@@ -216,6 +312,38 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
 
     if fav_changed {
         app.quick_access.save();
+    }
+    if let Some(idx) = bucket_remove_idx {
+        if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+            if idx < tab.bucket.len() {
+                tab.bucket.remove(idx);
+                app.mark_session_dirty();
+            }
+        }
+    }
+    if bucket_clear {
+        if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+            tab.bucket.clear();
+            app.mark_session_dirty();
+        }
+    }
+    if let Some(action) = bucket_transfer {
+        if let Some(dest) = app.current_active_dir() {
+            let paths = app
+                .tabs
+                .get(active_tab_idx)
+                .map(|t| t.bucket.clone())
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                app.start_transfer(paths, dest, action);
+                if action == ClipboardAction::Move {
+                    if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+                        tab.bucket.clear();
+                        app.mark_session_dirty();
+                    }
+                }
+            }
+        }
     }
     if let Some(path) = qa_action {
         app.navigate_active_tab_last_active_lane(path);

@@ -329,9 +329,25 @@ impl FilerApp {
                     let mut sorted: Vec<_> = selected_set.iter().cloned().collect();
                     sorted.sort();
                     for path in sorted {
-                        if path.is_dir() {
-                            new_sections.push(Section::new(path.clone()));
-                            load_targets.push(path);
+                        // 実体ディレクトリ、または .lnk が指すディレクトリを透過的に展開
+                        let target_dir = if path.is_dir() {
+                            Some(path.clone())
+                        } else {
+                            lane.columns
+                                .get(col_idx)
+                                .and_then(|c| {
+                                    c.sections.iter().find_map(|s| {
+                                        s.entries
+                                            .iter()
+                                            .find(|e| e.path == path)
+                                            .and_then(|e| e.resolved_dir_target.clone())
+                                    })
+                                })
+                                .or_else(|| crate::shortcut_lnk::resolve_lnk_dir_target(&path))
+                        };
+                        if let Some(dir) = target_dir {
+                            new_sections.push(Section::new(dir.clone()));
+                            load_targets.push(dir);
                         }
                     }
                     if !new_sections.is_empty() {
@@ -354,6 +370,22 @@ impl FilerApp {
             self.load_directory_for_section(lane_id, path);
         }
         self.mark_session_dirty();
+    }
+
+    pub fn current_active_dir(&self) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.active_tab_idx)?;
+        let (l_idx, c_idx) = self
+            .active_lane_idx
+            .zip(self.active_col_idx)
+            .unwrap_or_else(|| {
+                let l = tab.last_active_lane_idx.min(tab.lanes.len().saturating_sub(1));
+                (l, 0)
+            });
+        tab.lanes
+            .get(l_idx)
+            .and_then(|l| l.columns.get(c_idx).or_else(|| l.columns.first()))
+            .and_then(|c| c.sections.first())
+            .map(|s| s.path.clone())
     }
 
     pub fn navigate_active_tab_last_active_lane(&mut self, path: PathBuf) {

@@ -80,6 +80,7 @@ pub fn build_app_session(tabs: &[Tab], active_tab_idx: usize) -> AppSession {
                 name: t.name.clone(),
                 scroll_offset: t.scroll_offset,
                 last_active_lane_idx: t.last_active_lane_idx,
+                bucket: t.bucket.clone(),
                 lanes: t
                     .lanes
                     .iter()
@@ -142,6 +143,7 @@ pub fn restore_tabs_from_session(session: AppSession) -> Option<(Vec<Tab>, usize
                 lanes,
                 scroll_offset: ts.scroll_offset,
                 last_active_lane_idx: last_active,
+                bucket: ts.bucket,
             });
         }
     }
@@ -182,7 +184,8 @@ mod tests {
     #[test]
     fn session_roundtrip_preserves_tabs_and_lanes() {
         let mut next_id = 0;
-        let tab = Tab::new("Work".to_string(), PathBuf::from("C:\\Work"), &mut next_id);
+        let mut tab = Tab::new("Work".to_string(), PathBuf::from("C:\\Work"), &mut next_id);
+        tab.toggle_bucket(PathBuf::from("C:\\Work\\item.txt"));
         let session = build_app_session(&[tab], 0);
         let json = serde_json::to_string(&session).expect("serialize");
         let parsed: AppSession = serde_json::from_str(&json).expect("deserialize");
@@ -195,5 +198,6 @@ mod tests {
         assert_eq!(restored_tabs[0].name, "Work");
         assert_eq!(restored_tabs[0].lanes[0].path_input, "C:\\Work");
         assert_eq!(restored_tabs[0].lanes[0].columns.len(), 1);
+        assert_eq!(restored_tabs[0].bucket, vec![PathBuf::from("C:\\Work\\item.txt")]);
     }
 }

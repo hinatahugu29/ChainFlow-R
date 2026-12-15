@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tokio::runtime::Runtime;
 
+use crate::shortcut_lnk;
 use crate::types::{
     AppMessage, ClipboardAction, ConflictResolution, DirEntry, FileMetaSummary,
 };
@@ -37,6 +38,11 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
                         (dt.format("%Y/%m/%d %H:%M").to_string(), ts)
                     })
                     .unwrap_or_else(|| ("----/--/-- --:--".to_string(), 0));
+                let resolved_dir_target = if !is_dir {
+                    shortcut_lnk::resolve_lnk_dir_target(&entry_path)
+                } else {
+                    None
+                };
                 DirEntry {
                     name: e.file_name().to_string_lossy().to_string(),
                     path: entry_path,
@@ -44,6 +50,7 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
                     size,
                     modified,
                     modified_ts,
+                    resolved_dir_target,
                 }
             })
             .collect(),
