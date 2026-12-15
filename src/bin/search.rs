@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use rust_gpu_filer::search::SearchApp;
+use chainflow_r::search::SearchApp;
+use chainflow_r::ui::theme::setup_fonts;
 
 fn main() -> eframe::Result<()> {
     // 引数から開始パスを取得。なければカレントディレクトリ。
@@ -13,14 +14,15 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 600.0])
-            .with_title("ChainFlow Search (Rust)"),
+            .with_title("ChainFlow-R Search"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "chainflow_search_rust",
+        "chainflow_r_search",
         options,
-        Box::new(|_cc| {
+        Box::new(|cc| {
+            setup_fonts(&cc.egui_ctx);
             Box::new(SearchApp::new(initial_path))
         }),
     )

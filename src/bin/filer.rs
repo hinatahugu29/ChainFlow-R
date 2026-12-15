@@ -1,5 +1,5 @@
 use tokio::runtime::Runtime;
-use rust_gpu_filer::app::FilerApp;
+use chainflow_r::app::FilerApp;
 
 fn main() -> eframe::Result<()> {
     // Tokio ランタイムの初期化
@@ -8,12 +8,12 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1300.0, 900.0])
-            .with_title("ChainFlow GPU Filer - Modular Architecture"),
+            .with_title("ChainFlow-R Filer"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "rust_gpu_filer",
+        "chainflow_r_filer",
         native_options,
         Box::new(|cc| {
             let mut visuals = eframe::egui::Visuals::dark();

@@ -50,9 +50,11 @@ impl IDataObject_Impl for DataObject {
             
             let _ = GlobalUnlock(h_mem);
 
-            let mut medium = STGMEDIUM::default();
-            medium.tymed = TYMED_HGLOBAL.0 as u32;
-            medium.u.hGlobal = h_mem;
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: h_mem },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
             
             Ok(medium)
         }
@@ -120,7 +122,7 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
                 *rgelt = FORMATETC {
                     cfFormat: 15, // CF_HDROP
                     ptd: std::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0 as u32,
+                    dwAspect: DVASPECT_CONTENT.0,
                     lindex: -1,
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };

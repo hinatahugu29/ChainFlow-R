@@ -753,6 +753,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "chainflow_r"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "fs_extra",
+ "image",
+ "jwalk",
+ "open",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+ "unicode-normalization",
+ "windows 0.57.0",
+ "windows-core 0.57.0",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3094,33 +3117,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.48.0",
-]
-
-[[package]]
-name = "rust_gpu_filer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clipboard-win",
- "eframe",
- "egui",
- "egui_extras",
- "fs_extra",
- "image",
- "jwalk",
- "open",
- "rayon",
- "regex",
- "rfd",
- "serde",
- "serde_json",
- "tokio",
- "unicode-normalization",
- "walkdir",
- "windows 0.57.0",
- "windows-core 0.57.0",
- "windows-sys 0.52.0",
 ]
 
 [[package]]

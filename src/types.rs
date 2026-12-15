@@ -1,17 +1,18 @@
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use serde::{Serialize, Deserialize};
+use std::path::PathBuf;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
     pub modified: String,
+    pub modified_ts: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileTheme {
     pub extension_colors: HashMap<String, String>,
 }
@@ -32,13 +33,13 @@ impl Default for FileTheme {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
 pub struct QuickAccessItem {
     pub name: String,
     pub path: PathBuf,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct QuickAccessConfig {
     pub favorites: Vec<QuickAccessItem>,
 }
@@ -51,16 +52,27 @@ impl QuickAccessConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
-pub enum SortMode { Name, Extension, Date }
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortMode {
+    Name,
+    Extension,
+    Date,
+}
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
-pub enum FilterMode { All, FoldersOnly, FilesOnly }
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterMode {
+    All,
+    FoldersOnly,
+    FilesOnly,
+}
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
-pub enum ViewMode { Compact, Detailed }
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    Compact,
+    Detailed,
+}
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ColumnSession {
     pub section_paths: Vec<PathBuf>,
     pub width: f32,
@@ -71,14 +83,14 @@ pub struct ColumnSession {
     pub view_mode: ViewMode,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LaneSession {
     pub path_input: String,
     pub columns: Vec<ColumnSession>,
     pub height: f32,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TabSession {
     pub name: String,
     pub lanes: Vec<LaneSession>,
@@ -86,25 +98,54 @@ pub struct TabSession {
     pub last_active_lane_idx: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppSession {
     pub tabs: Vec<TabSession>,
     pub active_tab_idx: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum ClipboardAction { Copy, Move }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClipboardAction {
+    Copy,
+    Move,
+}
 
+#[derive(Clone, Debug)]
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub action: ClipboardAction,
 }
 
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub enum PaletteMode {
+    Command,
+    InputFileName { is_dir: bool, parent_path: PathBuf },
+    Search,
+}
+
+#[derive(Clone, Debug)]
+pub enum FileOpAction {
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
+    Paste(PathBuf),
+    Rename(PathBuf, String),
+    DeleteFromDisk(Vec<PathBuf>),
+    MoveTo(Vec<PathBuf>, PathBuf),
+    CopyTo(Vec<PathBuf>, PathBuf),
+    CreateEntry { is_dir: bool, target: PathBuf },
+    Open(PathBuf),
+    Reveal(PathBuf),
+}
+
+#[derive(Debug)]
 pub enum AppMessage {
     DirectoryLoaded {
         lane_id: usize,
         path: PathBuf,
         entries: Vec<DirEntry>,
     },
-    FileOperationFinished, // 操作完了通知
+    FileOperationFinished {
+        affected_dirs: Vec<PathBuf>,
+        errors: Vec<String>,
+    },
 }

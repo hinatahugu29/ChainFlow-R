@@ -1,11 +1,119 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use crate::types::{DirEntry, SortMode, FilterMode, ViewMode};
+
+use crate::types::{DirEntry, FilterMode, SortMode, ViewMode};
 
 pub struct Section {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
     pub is_loading: bool,
+    cached_indices: Vec<usize>,
+    cache_key: Option<(SortMode, bool, FilterMode)>,
+    entries_dirty: bool,
+}
+
+impl Section {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            entries: Vec::new(),
+            is_loading: true,
+            cached_indices: Vec::new(),
+            cache_key: None,
+            entries_dirty: true,
+        }
+    }
+
+    pub fn set_entries(&mut self, entries: Vec<DirEntry>) {
+        self.entries = entries;
+        self.is_loading = false;
+        self.entries_dirty = true;
+    }
+
+    pub fn clear_for_reload(&mut self, new_path: Option<PathBuf>) {
+        if let Some(p) = new_path {
+            self.path = p;
+        }
+        self.entries.clear();
+        self.cached_indices.clear();
+        self.is_loading = true;
+        self.entries_dirty = true;
+    }
+
+    /// フィルタ・ソート条件またはエントリが変化した場合のみキャッシュを再構築し、
+    /// 表示順のインデックススライスを返す。
+    pub fn display_indices(
+        &mut self,
+        sort_mode: SortMode,
+        sort_desc: bool,
+        filter_mode: FilterMode,
+    ) -> &[usize] {
+        let key = (sort_mode, sort_desc, filter_mode);
+        if !self.entries_dirty && self.cache_key == Some(key) {
+            return &self.cached_indices;
+        }
+
+        let mut indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| match filter_mode {
+                FilterMode::All => true,
+                FilterMode::FoldersOnly => e.is_dir,
+                FilterMode::FilesOnly => !e.is_dir,
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let entries = &self.entries;
+        indices.sort_by(|&ai, &bi| {
+            let a = &entries[ai];
+            let b = &entries[bi];
+            if a.is_dir != b.is_dir {
+                return if a.is_dir {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            let res = match sort_mode {
+                SortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortMode::Extension => {
+                    let a_ext = a
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let b_ext = b
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    a_ext
+                        .cmp(&b_ext)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                }
+                SortMode::Date => a
+                    .modified_ts
+                    .cmp(&b.modified_ts)
+                    .then_with(|| a.modified.cmp(&b.modified))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            if sort_desc {
+                res.reverse()
+            } else {
+                res
+            }
+        });
+
+        self.cached_indices = indices;
+        self.cache_key = Some(key);
+        self.entries_dirty = false;
+        &self.cached_indices
+    }
 }
 
 pub struct Column {
@@ -51,5 +159,122 @@ impl Lane {
             selected_paths: Vec::new(),
             height: 300.0,
         }
+    }
+
+    pub fn new_with_root(id: usize, root_path: PathBuf) -> Self {
+        let mut lane = Self::new(id, root_path.clone());
+        lane.columns.push(Column::new(vec![Section::new(root_path)]));
+        lane.selected_paths.push(HashSet::new());
+        lane
+    }
+
+    pub fn reset_to_path(&mut self, path: PathBuf) {
+        self.path_input = path.to_string_lossy().to_string();
+        self.selected_paths.clear();
+        self.columns.clear();
+        self.columns.push(Column::new(vec![Section::new(path)]));
+        self.selected_paths.push(HashSet::new());
+    }
+}
+
+/// 1つの作業スペース（タブ）を表す構造体
+pub struct Tab {
+    pub name: String,
+    pub lanes: Vec<Lane>,
+    pub scroll_offset: f32,
+    pub last_active_lane_idx: usize,
+}
+
+impl Tab {
+    pub fn new(name: String, root_path: PathBuf, next_id: &mut usize) -> Self {
+        let lane_id = *next_id;
+        *next_id += 1;
+        let lane = Lane::new_with_root(lane_id, root_path);
+
+        Self {
+            name,
+            lanes: vec![lane],
+            scroll_offset: 0.0,
+            last_active_lane_idx: 0,
+        }
+    }
+
+    pub fn update_name(&mut self) {
+        if let Some(lane) = self.lanes.get(self.last_active_lane_idx) {
+            let root_name = PathBuf::from(&lane.path_input)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("/")
+                .to_string();
+            let tip_name = lane
+                .columns
+                .last()
+                .and_then(|col| col.sections.first())
+                .and_then(|sec| sec.path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&root_name)
+                .to_string();
+            self.name = if root_name == tip_name {
+                root_name
+            } else {
+                format!("{} > {}", root_name, tip_name)
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(name: &str, is_dir: bool, ts: i64) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            path: PathBuf::from(format!("C:\\test\\{}", name)),
+            is_dir,
+            size: 100,
+            modified: "2026/01/01 00:00".to_string(),
+            modified_ts: ts,
+        }
+    }
+
+    #[test]
+    fn section_sorts_dirs_first_and_caches() {
+        let mut sec = Section::new(PathBuf::from("C:\\test"));
+        sec.set_entries(vec![
+            make_entry("b.txt", false, 200),
+            make_entry("z_dir", true, 100),
+            make_entry("a.rs", false, 300),
+            make_entry("a_dir", true, 50),
+        ]);
+
+        let idxs = sec
+            .display_indices(SortMode::Name, false, FilterMode::All)
+            .to_vec();
+        let names: Vec<&str> = idxs.iter().map(|&i| sec.entries[i].name.as_str()).collect();
+        assert_eq!(names, vec!["a_dir", "z_dir", "a.rs", "b.txt"]);
+
+        let idxs_desc = sec
+            .display_indices(SortMode::Date, true, FilterMode::FilesOnly)
+            .to_vec();
+        let names_desc: Vec<&str> = idxs_desc
+            .iter()
+            .map(|&i| sec.entries[i].name.as_str())
+            .collect();
+        assert_eq!(names_desc, vec!["a.rs", "b.txt"]);
+    }
+
+    #[test]
+    fn tab_update_name_reflects_root_and_tip() {
+        let mut next_id = 0;
+        let mut tab = Tab::new("Home".to_string(), PathBuf::from("C:\\Root"), &mut next_id);
+        tab.update_name();
+        assert_eq!(tab.name, "Root");
+
+        tab.lanes[0]
+            .columns
+            .push(Column::new(vec![Section::new(PathBuf::from("C:\\Root\\Sub"))]));
+        tab.update_name();
+        assert_eq!(tab.name, "Root > Sub");
     }
 }
