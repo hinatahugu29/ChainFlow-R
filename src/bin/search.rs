@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use chainflow_r::search::SearchApp;
 use chainflow_r::ui::theme::setup_fonts;
+use chainflow_r::win_chrome;
 
 fn main() -> eframe::Result<()> {
     // 引数から開始パスを取得。なければカレントディレクトリ。
@@ -22,6 +23,7 @@ fn main() -> eframe::Result<()> {
         "chainflow_r_search",
         options,
         Box::new(|cc| {
+            win_chrome::apply_dark_title_bar(cc);
             setup_fonts(&cc.egui_ctx);
             Box::new(SearchApp::new(initial_path))
         }),

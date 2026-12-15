@@ -11,3 +11,4 @@ pub mod tools;
 pub mod types;
 pub mod ui;
 pub mod undo;
+pub mod win_chrome;

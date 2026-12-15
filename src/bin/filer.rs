@@ -1,5 +1,6 @@
 use tokio::runtime::Runtime;
 use chainflow_r::app::FilerApp;
+use chainflow_r::win_chrome;
 
 fn main() -> eframe::Result<()> {
     // Tokio ランタイムの初期化
@@ -16,6 +17,7 @@ fn main() -> eframe::Result<()> {
         "chainflow_r_filer",
         native_options,
         Box::new(|cc| {
+            win_chrome::apply_dark_title_bar(cc);
             let mut visuals = eframe::egui::Visuals::dark();
             visuals.window_rounding = 8.0.into();
             cc.egui_ctx.set_visuals(visuals);

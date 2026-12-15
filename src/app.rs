@@ -795,6 +795,7 @@ impl eframe::App for FilerApp {
         self.hovered_lane_idx = None;
         self.hovered_col_idx = None;
 
+        ui::status_bar::show_status_bar(self, ctx);
         ui::sidebar::show_sidebar(self, ctx);
         ui::minimap::show_minimap(self, ctx, prev_hovered_lane);
         ui::preview_panel::show_preview_panel(self, ctx);
