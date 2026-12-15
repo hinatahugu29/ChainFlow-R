@@ -1,13 +1,16 @@
 use eframe::egui;
+use std::sync::atomic::Ordering;
 
 use crate::app::FilerApp;
 use crate::types::{ClipboardAction, ConflictResolution};
 use crate::ui::theme::format_size;
 
-/// 同名衝突時の確認ダイアログと完全削除確認ダイアログを描画する
+/// 同名衝突確認・完全削除確認・操作進捗・実行中終了ガードを描画する
 pub fn show_dialogs(app: &mut FilerApp, ctx: &egui::Context) {
     show_conflict_dialog(app, ctx);
     show_permanent_delete_dialog(app, ctx);
+    show_progress_overlay(app, ctx);
+    show_close_guard_dialog(app, ctx);
 }
 
 fn show_conflict_dialog(app: &mut FilerApp, ctx: &egui::Context) {
@@ -168,5 +171,92 @@ fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
         app.execute_permanent_delete(paths);
     } else if cancel {
         app.confirm_permanent_delete = None;
+    }
+}
+
+fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
+    let Some(op) = &app.active_file_op else {
+        return;
+    };
+
+    let ratio = if op.total > 0 {
+        (op.completed as f32 / op.total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut cancel_clicked = false;
+
+    egui::Window::new(format!("⏳ {}", op.label))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -32.0))
+        .default_width(340.0)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::ProgressBar::new(ratio)
+                    .text(format!("{} / {}", op.completed, op.total))
+                    .animate(true),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.weak(&op.current_item);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("中断").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+        });
+
+    if cancel_clicked {
+        if let Some(active) = &app.active_file_op {
+            active.cancel_flag.store(true, Ordering::Relaxed);
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {
+    if !app.confirm_close_during_op {
+        return;
+    }
+
+    let mut abort_and_close = false;
+    let mut keep_running = false;
+
+    egui::Window::new("⚠ ファイル操作が実行中です")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(400.0)
+        .show(ctx, |ui| {
+            ui.label("ファイル操作が進行中です。操作を中断して終了しますか？");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(
+                        egui::RichText::new("中断して終了").color(egui::Color32::LIGHT_RED),
+                    )
+                    .clicked()
+                {
+                    abort_and_close = true;
+                }
+                if ui.button("続行する").clicked()
+                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    keep_running = true;
+                }
+            });
+        });
+
+    if abort_and_close {
+        if let Some(op) = &app.active_file_op {
+            op.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        app.confirm_close_during_op = false;
+        app.allow_close_during_op = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    } else if keep_running {
+        app.confirm_close_during_op = false;
     }
 }

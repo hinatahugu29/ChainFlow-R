@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
@@ -175,6 +177,16 @@ pub enum FileOpAction {
 
 use crate::undo::UndoRecord;
 
+#[derive(Clone, Debug)]
+pub struct ActiveFileOp {
+    pub id: u64,
+    pub label: String,
+    pub completed: usize,
+    pub total: usize,
+    pub current_item: String,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
 #[derive(Debug)]
 pub enum AppMessage {
     DirectoryLoaded {
@@ -182,7 +194,14 @@ pub enum AppMessage {
         path: PathBuf,
         entries: Vec<DirEntry>,
     },
+    FileOperationProgress {
+        op_id: u64,
+        completed: usize,
+        total: usize,
+        current_item: String,
+    },
     FileOperationFinished {
+        op_id: Option<u64>,
         affected_dirs: Vec<PathBuf>,
         errors: Vec<String>,
         undo_record: Option<UndoRecord>,

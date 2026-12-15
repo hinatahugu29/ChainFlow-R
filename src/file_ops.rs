@@ -1,7 +1,9 @@
 use chrono::{DateTime, Local};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tokio::runtime::Runtime;
 
@@ -363,19 +365,137 @@ pub fn spawn_load_directory(
     });
 }
 
+/// 進捗分母のためにコピー/移動対象の総ファイル数を数える
+pub fn count_work_items(pairs: &[(PathBuf, PathBuf)], action: ClipboardAction) -> usize {
+    let mut total = 0usize;
+    for (src, _) in pairs {
+        if src.is_dir() && action == ClipboardAction::Copy {
+            total += count_files_in_dir(src).max(1);
+        } else {
+            total += 1;
+        }
+    }
+    total.max(1)
+}
+
+fn count_files_in_dir(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            count += count_files_in_dir(&p);
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn copy_dir_recursive_with_progress<F>(
+    src: &Path,
+    dst: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path),
+{
+    if cancel_flag.load(AtomicOrdering::Relaxed) {
+        return Err("操作をキャンセルしました。".to_string());
+    }
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("フォルダ作成失敗 ({}): {}", dst.display(), e))?;
+    let read_dir = std::fs::read_dir(src)
+        .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
+
+    for entry in read_dir {
+        if cancel_flag.load(AtomicOrdering::Relaxed) {
+            return Err("操作をキャンセルしました。".to_string());
+        }
+        let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive_with_progress(&src_path, &dst_path, cancel_flag, on_item)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("コピー失敗 ({}): {}", src_path.display(), e))?;
+            on_item(&src_path);
+        }
+    }
+    Ok(())
+}
+
+pub fn copy_to_exact_path_with_progress<F>(
+    src: &Path,
+    target: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path),
+{
+    if cancel_flag.load(AtomicOrdering::Relaxed) {
+        return Err("操作をキャンセルしました。".to_string());
+    }
+    if src == target {
+        return Ok(());
+    }
+    let dest_parent = target
+        .parent()
+        .ok_or_else(|| format!("出力先の親ディレクトリが不明です: {}", target.display()))?;
+    if src.is_dir() && is_same_or_descendant(src, dest_parent) {
+        return Err(format!(
+            "自分自身または子フォルダへコピーできません: {}",
+            src.display()
+        ));
+    }
+
+    if src.is_dir() {
+        copy_dir_recursive_with_progress(src, target, cancel_flag, on_item)
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("出力先フォルダ作成失敗 ({}): {}", parent.display(), e))?;
+        }
+        std::fs::copy(src, target)
+            .map_err(|e| format!("コピー失敗 ({}): {}", src.display(), e))?;
+        on_item(src);
+        Ok(())
+    }
+}
+
 pub fn spawn_planned_transfer(
     rt: &Runtime,
     tx: Sender<AppMessage>,
+    op_id: u64,
+    cancel_flag: Arc<AtomicBool>,
     pairs: Vec<(PathBuf, PathBuf)>,
     action: ClipboardAction,
 ) {
     rt.spawn(async move {
+        let total = count_work_items(&pairs, action);
+        let mut completed = 0usize;
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let mut succeeded_pairs = Vec::new();
         let mut created_copies = Vec::new();
 
+        let _ = tx.send(AppMessage::FileOperationProgress {
+            op_id,
+            completed: 0,
+            total,
+            current_item: "準備中...".to_string(),
+        });
+
         for (src, target) in pairs {
+            if cancel_flag.load(AtomicOrdering::Relaxed) {
+                errors.push("操作をキャンセルしました。".to_string());
+                break;
+            }
             if let Some(parent) = src.parent() {
                 affected.insert(parent.to_path_buf());
             }
@@ -384,20 +504,56 @@ pub fn spawn_planned_transfer(
             }
             let target_existed = target.exists();
             let res = match action {
-                ClipboardAction::Copy => copy_to_exact_path(&src, &target),
-                ClipboardAction::Move => move_to_exact_path(&src, &target),
+                ClipboardAction::Copy => {
+                    let tx_prog = tx.clone();
+                    let mut on_item = |p: &Path| {
+                        completed += 1;
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = tx_prog.send(AppMessage::FileOperationProgress {
+                            op_id,
+                            completed,
+                            total,
+                            current_item: name,
+                        });
+                    };
+                    copy_to_exact_path_with_progress(&src, &target, &cancel_flag, &mut on_item)
+                }
+                ClipboardAction::Move => {
+                    let r = move_to_exact_path(&src, &target);
+                    completed += 1;
+                    let name = src
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = tx.send(AppMessage::FileOperationProgress {
+                        op_id,
+                        completed,
+                        total,
+                        current_item: name,
+                    });
+                    r
+                }
             };
             match res {
                 Ok(()) => match action {
                     ClipboardAction::Move => succeeded_pairs.push((src, target)),
                     ClipboardAction::Copy => {
-                        // 新規に作られた複製のみ Undo 対象（既存上書きの巻き戻しはしない）
                         if !target_existed {
                             created_copies.push(target);
                         }
                     }
                 },
-                Err(err) => errors.push(err),
+                Err(err) => {
+                    errors.push(err);
+                    if cancel_flag.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -412,6 +568,7 @@ pub fn spawn_planned_transfer(
         };
 
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: Some(op_id),
             affected_dirs: affected.into_iter().collect(),
             errors,
             undo_record,
@@ -434,6 +591,7 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
             Err(e) => (vec![e], None),
         };
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: None,
             affected_dirs: affected,
             errors,
             undo_record,
@@ -454,6 +612,7 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
         };
 
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: None,
             affected_dirs: affected.into_iter().collect(),
             errors,
             undo_record: None,
@@ -476,6 +635,7 @@ pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<P
         }
 
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: None,
             affected_dirs: affected.into_iter().collect(),
             errors,
             undo_record: None,
@@ -494,6 +654,7 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
             Err(e) => vec![e],
         };
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: None,
             affected_dirs: affected,
             errors,
             undo_record: None,
@@ -622,6 +783,29 @@ mod tests {
         );
         let renamed = resolve_conflict_target(&src, &dst, ConflictResolution::Rename).unwrap();
         assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "dst (1).txt");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_with_progress_respects_cancel_flag() {
+        let root = make_temp_dir("progress_cancel");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("1.txt"), "a").unwrap();
+        std::fs::write(src.join("2.txt"), "b").unwrap();
+
+        assert_eq!(
+            count_work_items(&[(src.clone(), dst.clone())], ClipboardAction::Copy),
+            2
+        );
+
+        let cancel = AtomicBool::new(true);
+        let mut seen = 0usize;
+        let res = copy_to_exact_path_with_progress(&src, &dst, &cancel, &mut |_| seen += 1);
+        assert!(res.is_err());
+        assert_eq!(seen, 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

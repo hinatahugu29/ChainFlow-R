@@ -1,7 +1,9 @@
 use eframe::egui;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
@@ -12,8 +14,8 @@ use crate::preview::PreviewCache;
 use crate::session;
 use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameActions};
 use crate::types::{
-    AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution, FileOpAction,
-    FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
+    ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
+    FileOpAction, FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
 };
 use crate::ui;
 use crate::undo::{self, UndoStack};
@@ -49,6 +51,10 @@ pub struct FilerApp {
     pub pending_transfer: Option<PendingTransfer>,
     pub confirm_permanent_delete: Option<Vec<PathBuf>>,
     pub undo_stack: UndoStack,
+    pub active_file_op: Option<ActiveFileOp>,
+    pub next_op_id: u64,
+    pub confirm_close_during_op: bool,
+    pub allow_close_during_op: bool,
 
     // コマンドパレット
     pub palette_open: bool,
@@ -111,6 +117,10 @@ impl FilerApp {
             pending_transfer: None,
             confirm_permanent_delete: None,
             undo_stack: UndoStack::default(),
+            active_file_op: None,
+            next_op_id: 1,
+            confirm_close_during_op: false,
+            allow_close_during_op: false,
             palette_open: false,
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
@@ -415,11 +425,31 @@ impl FilerApp {
                         }
                     }
                 }
+                AppMessage::FileOperationProgress {
+                    op_id,
+                    completed,
+                    total,
+                    current_item,
+                } => {
+                    if let Some(op) = &mut self.active_file_op {
+                        if op.id == op_id {
+                            op.completed = completed;
+                            op.total = total;
+                            op.current_item = current_item;
+                        }
+                    }
+                }
                 AppMessage::FileOperationFinished {
+                    op_id,
                     affected_dirs,
                     errors,
                     undo_record,
                 } => {
+                    if let Some(finished_id) = op_id {
+                        if self.active_file_op.as_ref().is_some_and(|o| o.id == finished_id) {
+                            self.active_file_op = None;
+                        }
+                    }
                     if !errors.is_empty() {
                         self.last_errors = errors;
                     }
@@ -439,6 +469,7 @@ impl FilerApp {
             .as_ref()
             .is_some_and(|p| p.active_conflict.is_some())
             || self.confirm_permanent_delete.is_some()
+            || self.confirm_close_during_op
     }
 
     pub fn execute_permanent_delete(&mut self, paths: Vec<PathBuf>) {
@@ -522,7 +553,31 @@ impl FilerApp {
         if let Some((pairs, action)) = finished {
             self.pending_transfer = None;
             if !pairs.is_empty() {
-                file_ops::spawn_planned_transfer(&self.rt, self.tx.clone(), pairs, action);
+                let op_id = self.next_op_id;
+                self.next_op_id += 1;
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let label = match action {
+                    ClipboardAction::Copy => "コピー中...",
+                    ClipboardAction::Move => "移動中...",
+                }
+                .to_string();
+                let total = pairs.len();
+                self.active_file_op = Some(ActiveFileOp {
+                    id: op_id,
+                    label,
+                    completed: 0,
+                    total,
+                    current_item: "準備中...".to_string(),
+                    cancel_flag: cancel_flag.clone(),
+                });
+                file_ops::spawn_planned_transfer(
+                    &self.rt,
+                    self.tx.clone(),
+                    op_id,
+                    cancel_flag,
+                    pairs,
+                    action,
+                );
             }
         }
     }
@@ -591,6 +646,15 @@ impl eframe::App for FilerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ファイル操作実行中の終了ガード
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.active_file_op.is_some()
+            && !self.allow_close_during_op
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close_during_op = true;
+        }
+
         let mut actions = FrameActions::default();
 
         handle_global_shortcuts(self, ctx, &mut actions);

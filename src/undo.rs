@@ -118,6 +118,7 @@ pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
     rt.spawn(async move {
         let (affected_dirs, errors) = execute_undo_record(&record);
         let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id: None,
             affected_dirs,
             errors,
             undo_record: None,
