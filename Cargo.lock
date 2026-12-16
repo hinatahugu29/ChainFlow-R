@@ -688,7 +688,7 @@ dependencies = [
  "log",
  "quick-xml 0.37.5",
  "serde",
- "zip 4.2.0",
+ "zip",
 ]
 
 [[package]]
@@ -813,7 +813,7 @@ dependencies = [
  "windows 0.57.0",
  "windows-core 0.57.0",
  "winresource",
- "zip 2.6.1",
+ "zip",
 ]
 
 [[package]]
@@ -5469,21 +5469,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "zip"
-version = "2.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
-dependencies = [
- "arbitrary",
- "crc32fast",
- "crossbeam-utils",
- "flate2",
- "indexmap",
- "memchr",
- "zopfli",
 ]
 
 [[package]]
