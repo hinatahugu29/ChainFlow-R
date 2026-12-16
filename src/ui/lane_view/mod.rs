@@ -227,11 +227,14 @@ pub fn show_central_lanes(
                                                             lane.columns.iter_mut().enumerate()
                                                         {
                                                             ui.push_id(col_idx, |ui| {
-                                                                if !column.is_manual_width {
+                                                                // 自動幅の列は上限なし（列が1つでもレーン右端まで広がる）。
+                                                                // 手動で幅を変えた列だけ 80〜1200px に制限する。
+                                                                if column.is_manual_width {
+                                                                    column.width =
+                                                                        column.width.clamp(80.0, 1200.0);
+                                                                } else {
                                                                     column.width = auto_w;
                                                                 }
-                                                                column.width =
-                                                                    column.width.clamp(80.0, 1200.0);
 
                                                                 let is_col_hovered_current =
                                                                     is_lane_hovered
