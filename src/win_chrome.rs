@@ -1,3 +1,15 @@
+/// 埋め込み PNG アセットからウィンドウ／タスクバー用の `egui::IconData` を生成する
+pub fn load_app_icon() -> Option<eframe::egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/app_icon_128.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 /// Windows 10/11 のウィンドウタイトルバーをダークモードへ同期する
 #[cfg(windows)]
 pub fn apply_dark_title_bar(cc: &eframe::CreationContext<'_>) {

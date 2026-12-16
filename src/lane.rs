@@ -1,8 +1,22 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::types::{DirEntry, FilterMode, SortMode, ViewMode};
+
+/// カラム内絞り込み用マッチング（大文字小文字無視・NFKC正規化・スペース区切り AND）
+pub fn matches_filter_query(name: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let norm_name: String = name.nfkc().collect::<String>().to_lowercase();
+    trimmed.split_whitespace().all(|term| {
+        let norm_term: String = term.nfkc().collect::<String>().to_lowercase();
+        norm_name.contains(&norm_term)
+    })
+}
 
 /// 大文字・小文字を区別しない自然順比較（例: `file2` < `file10`）
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -62,7 +76,7 @@ pub struct Section {
     pub entries: Vec<DirEntry>,
     pub is_loading: bool,
     cached_indices: Vec<usize>,
-    cache_key: Option<(SortMode, bool, FilterMode)>,
+    cache_key: Option<(SortMode, bool, FilterMode, String)>,
     entries_dirty: bool,
 }
 
@@ -82,6 +96,22 @@ impl Section {
         self.entries = entries;
         self.is_loading = false;
         self.entries_dirty = true;
+    }
+
+    /// 後追い非同期で解決された `.lnk` ターゲットを反映する
+    pub fn apply_resolved_lnk_targets(&mut self, resolved: &[(PathBuf, PathBuf)]) {
+        let mut changed = false;
+        for (lnk_path, target_dir) in resolved {
+            if let Some(entry) = self.entries.iter_mut().find(|e| &e.path == lnk_path) {
+                if entry.resolved_dir_target.as_ref() != Some(target_dir) {
+                    entry.resolved_dir_target = Some(target_dir.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.entries_dirty = true;
+        }
     }
 
     /// 移動・削除されたパスを即座に一覧から伏せる（SMB等でのゴースト対策）
@@ -110,9 +140,20 @@ impl Section {
         sort_mode: SortMode,
         sort_desc: bool,
         filter_mode: FilterMode,
+        filter_query: &str,
     ) -> &[usize] {
-        let key = (sort_mode, sort_desc, filter_mode);
-        if !self.entries_dirty && self.cache_key == Some(key) {
+        let trimmed_query = filter_query.trim();
+        let cache_hit = !self.entries_dirty
+            && self
+                .cache_key
+                .as_ref()
+                .is_some_and(|(sm, sd, fm, q)| {
+                    *sm == sort_mode
+                        && *sd == sort_desc
+                        && *fm == filter_mode
+                        && q.as_str() == trimmed_query
+                });
+        if cache_hit {
             return &self.cached_indices;
         }
 
@@ -120,10 +161,13 @@ impl Section {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| match filter_mode {
-                FilterMode::All => true,
-                FilterMode::FoldersOnly => e.is_dir_like(),
-                FilterMode::FilesOnly => !e.is_dir_like(),
+            .filter(|(_, e)| {
+                let kind_ok = match filter_mode {
+                    FilterMode::All => true,
+                    FilterMode::FoldersOnly => e.is_dir_like(),
+                    FilterMode::FilesOnly => !e.is_dir_like(),
+                };
+                kind_ok && matches_filter_query(&e.name, trimmed_query)
             })
             .map(|(i, _)| i)
             .collect();
@@ -168,7 +212,7 @@ impl Section {
         });
 
         self.cached_indices = indices;
-        self.cache_key = Some(key);
+        self.cache_key = Some((sort_mode, sort_desc, filter_mode, trimmed_query.to_string()));
         self.entries_dirty = false;
         &self.cached_indices
     }
@@ -183,6 +227,8 @@ pub struct Column {
     pub filter_mode: FilterMode,
     pub view_mode: ViewMode,
     pub last_selected_idx: Option<usize>,
+    pub filter_query: String,
+    pub filter_open: bool,
 }
 
 impl Column {
@@ -196,6 +242,8 @@ impl Column {
             filter_mode: FilterMode::All,
             view_mode: ViewMode::Detailed,
             last_selected_idx: None,
+            filter_query: String::new(),
+            filter_open: false,
         }
     }
 }
@@ -208,6 +256,8 @@ pub struct Lane {
     pub height: f32,
     pub history_back: Vec<PathBuf>,
     pub history_forward: Vec<PathBuf>,
+    pub last_hovered_col_idx: Option<usize>,
+    pub h_scroll_offset: f32,
 }
 
 impl Lane {
@@ -220,6 +270,8 @@ impl Lane {
             height: 300.0,
             history_back: Vec::new(),
             history_forward: Vec::new(),
+            last_hovered_col_idx: None,
+            h_scroll_offset: 0.0,
         }
     }
 
@@ -236,11 +288,36 @@ impl Lane {
         self.columns.clear();
         self.columns.push(Column::new(vec![Section::new(path)]));
         self.selected_paths.push(HashSet::new());
+        self.last_hovered_col_idx = None;
+        self.h_scroll_offset = 0.0;
+    }
+
+    pub fn root_path(&self) -> PathBuf {
+        self.columns
+            .first()
+            .and_then(|c| c.sections.first())
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| PathBuf::from(&self.path_input))
+    }
+
+    /// アドレスバーに表示する現在パス（アクティブカラム優先、未指定時は最右カラム）
+    pub fn display_path(&self, active_col_idx: Option<usize>) -> PathBuf {
+        active_col_idx
+            .and_then(|c_idx| self.columns.get(c_idx))
+            .and_then(|c| c.sections.first())
+            .map(|s| s.path.clone())
+            .or_else(|| {
+                self.columns
+                    .last()
+                    .and_then(|c| c.sections.first())
+                    .map(|s| s.path.clone())
+            })
+            .unwrap_or_else(|| self.root_path())
     }
 
     pub fn navigate_to(&mut self, path: PathBuf) {
-        let current = PathBuf::from(&self.path_input);
-        if current != path && !self.path_input.is_empty() {
+        let current = self.root_path();
+        if current != path && !current.as_os_str().is_empty() {
             self.history_back.push(current);
             if self.history_back.len() > 50 {
                 self.history_back.remove(0);
@@ -252,8 +329,8 @@ impl Lane {
 
     pub fn go_back(&mut self) -> Option<PathBuf> {
         let prev = self.history_back.pop()?;
-        let current = PathBuf::from(&self.path_input);
-        if !self.path_input.is_empty() {
+        let current = self.root_path();
+        if !current.as_os_str().is_empty() {
             self.history_forward.push(current);
         }
         self.reset_to_path(prev.clone());
@@ -262,8 +339,8 @@ impl Lane {
 
     pub fn go_forward(&mut self) -> Option<PathBuf> {
         let next = self.history_forward.pop()?;
-        let current = PathBuf::from(&self.path_input);
-        if !self.path_input.is_empty() {
+        let current = self.root_path();
+        if !current.as_os_str().is_empty() {
             self.history_back.push(current);
         }
         self.reset_to_path(next.clone());
@@ -312,7 +389,8 @@ impl Tab {
 
     pub fn update_name(&mut self) {
         if let Some(lane) = self.lanes.get(self.last_active_lane_idx) {
-            let root_name = PathBuf::from(&lane.path_input)
+            let root = lane.root_path();
+            let root_name = root
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("/")
@@ -361,19 +439,31 @@ mod tests {
         ]);
 
         let idxs = sec
-            .display_indices(SortMode::Name, false, FilterMode::All)
+            .display_indices(SortMode::Name, false, FilterMode::All, "")
             .to_vec();
         let names: Vec<&str> = idxs.iter().map(|&i| sec.entries[i].name.as_str()).collect();
         assert_eq!(names, vec!["a_dir", "z_dir", "a.rs", "b.txt"]);
 
         let idxs_desc = sec
-            .display_indices(SortMode::Date, true, FilterMode::FilesOnly)
+            .display_indices(SortMode::Date, true, FilterMode::FilesOnly, "")
             .to_vec();
         let names_desc: Vec<&str> = idxs_desc
             .iter()
             .map(|&i| sec.entries[i].name.as_str())
             .collect();
         assert_eq!(names_desc, vec!["a.rs", "b.txt"]);
+
+        // テキスト絞り込み（AND + NFKC + 大文字小文字無視）
+        sec.set_entries(vec![
+            make_entry("見積書_ＡＢＣ_2026.xlsx", false, 100),
+            make_entry("見積書_XYZ_2025.xlsx", false, 200),
+            make_entry("notes.txt", false, 300),
+        ]);
+        let filtered = sec
+            .display_indices(SortMode::Name, false, FilterMode::All, "見積書 abc")
+            .to_vec();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(sec.entries[filtered[0]].name, "見積書_ＡＢＣ_2026.xlsx");
     }
 
     #[test]
@@ -427,5 +517,18 @@ mod tests {
             .push(Column::new(vec![Section::new(PathBuf::from("C:\\Root\\Sub"))]));
         tab.update_name();
         assert_eq!(tab.name, "Root > Sub");
+    }
+
+    #[test]
+    fn lane_display_path_tracks_active_or_rightmost_column() {
+        let mut lane = Lane::new_with_root(0, PathBuf::from("C:\\Root"));
+        lane.columns
+            .push(Column::new(vec![Section::new(PathBuf::from("C:\\Root\\Sub"))]));
+        lane.path_input.clear();
+
+        assert_eq!(lane.root_path(), PathBuf::from("C:\\Root"));
+        assert_eq!(lane.display_path(Some(0)), PathBuf::from("C:\\Root"));
+        assert_eq!(lane.display_path(Some(1)), PathBuf::from("C:\\Root\\Sub"));
+        assert_eq!(lane.display_path(None), PathBuf::from("C:\\Root\\Sub"));
     }
 }

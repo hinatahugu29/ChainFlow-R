@@ -74,9 +74,12 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                 let mut fav_remove_idx: Option<usize> = None;
                 let fav_len = app.quick_access.favorites.len();
                 for i in 0..fav_len {
-                    let fav = &app.quick_access.favorites[i];
-                    let icon = if fav.path.is_dir() { "📁" } else { "📌" };
-                    let label_text = format!("{} {}", icon, fav.name);
+                    let (fav_name, fav_path) = {
+                        let fav = &app.quick_access.favorites[i];
+                        (fav.name.clone(), fav.path.clone())
+                    };
+                    let icon = if app.cached_is_dir(&fav_path) { "📁" } else { "📌" };
+                    let label_text = format!("{} {}", icon, fav_name);
 
                     if app.fav_drop_target_idx == Some(i) && app.fav_drag_idx.is_some() {
                         let (indicator_rect, _) = ui.allocate_at_least(
@@ -110,7 +113,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                     });
 
                     if resp.clicked() {
-                        qa_action = Some(fav.path.clone());
+                        qa_action = Some(fav_path.clone());
                     }
 
                     if resp.dragged()
@@ -241,7 +244,8 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                             .and_then(|p| p.file_name())
                             .and_then(|n| n.to_str())
                             .unwrap_or("");
-                        let icon = if path.is_dir() { "📁" } else { "📄" };
+                        let is_dir = app.cached_is_dir(path);
+                        let icon = if is_dir { "📁" } else { "📄" };
                         let resp = ui
                             .selectable_label(false, format!("{} {}", icon, name))
                             .on_hover_text(path.to_string_lossy());
@@ -253,7 +257,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                             );
                         }
                         if resp.double_clicked() {
-                            let nav = if path.is_dir() {
+                            let nav = if is_dir {
                                 path.clone()
                             } else {
                                 path.parent().map(PathBuf::from).unwrap_or_else(|| path.clone())
@@ -333,9 +337,8 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                     }
                 }
             }
+            app.sidebar_drop_hover = false;
         }
-        app.dragging_paths = None;
-        app.sidebar_drop_hover = false;
     }
 
     if fav_changed {

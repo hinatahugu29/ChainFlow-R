@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use tokio::runtime::Runtime;
 use chainflow_r::app::FilerApp;
 use chainflow_r::win_chrome;
@@ -6,10 +8,15 @@ fn main() -> eframe::Result<()> {
     // Tokio ランタイムの初期化
     let rt = Runtime::new().expect("Failed to create Tokio runtime");
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1300.0, 900.0])
+        .with_title("ChainFlow-R Filer");
+    if let Some(icon) = win_chrome::load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1300.0, 900.0])
-            .with_title("ChainFlow-R Filer"),
+        viewport,
         ..Default::default()
     };
 

@@ -64,6 +64,27 @@ impl QuickAccessConfig {
             let _ = std::fs::write("quick_access.json", j);
         }
     }
+
+    pub fn is_favorite(&self, path: &std::path::Path) -> bool {
+        self.favorites.iter().any(|f| f.path.as_path() == path)
+    }
+
+    /// お気に入りに追加または解除する。追加時は `true`、解除時は `false` を返す。
+    pub fn toggle_favorite(&mut self, path: PathBuf) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|f| f.path == path) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            self.favorites.push(QuickAccessItem { name, path });
+            true
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,12 +135,18 @@ pub struct TabSession {
     pub bucket: Vec<PathBuf>,
 }
 
+fn default_show_preview() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppSession {
     pub tabs: Vec<TabSession>,
     pub active_tab_idx: usize,
     #[serde(default)]
     pub recent_paths: Vec<PathBuf>,
+    #[serde(default = "default_show_preview")]
+    pub show_preview: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,6 +216,9 @@ pub enum FileOpAction {
     CreateEntry { is_dir: bool, target: PathBuf },
     Open(PathBuf),
     Reveal(PathBuf),
+    ConvertToPdf(Vec<PathBuf>),
+    CompressToZip(Vec<PathBuf>),
+    ExtractZip(Vec<PathBuf>),
 }
 
 use crate::undo::UndoRecord;
@@ -209,6 +239,11 @@ pub enum AppMessage {
         lane_id: usize,
         path: PathBuf,
         entries: Vec<DirEntry>,
+    },
+    LnkTargetsResolved {
+        lane_id: usize,
+        dir_path: PathBuf,
+        resolved: Vec<(PathBuf, PathBuf)>,
     },
     FileOperationProgress {
         op_id: u64,

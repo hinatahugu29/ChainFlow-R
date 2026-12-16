@@ -1,30 +1,93 @@
+use calamine::{open_workbook_auto, Data, Reader};
+use eframe::egui;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use tokio::runtime::Runtime;
+use zip::ZipArchive;
+
+use crate::archive::decode_zip_entry_name;
 
 /// テキストプレビューの最大読み込みバイト数（512 KB）
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 512 * 1024;
+const MAX_TABLE_ROWS: usize = 120;
+const MAX_TABLE_COLS: usize = 30;
+const MAX_EXCEL_SHEETS: usize = 12;
+const MAX_ZIP_ENTRIES: usize = 300;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZipPreviewEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetPreview {
+    pub name: String,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
+    pub total_cols: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewContent {
     Empty,
+    Loading,
     Directory,
-    Image { uri: String },
-    Text { content: String, truncated: bool },
-    Unsupported { ext: String },
+    Image {
+        uri: String,
+    },
+    Thumbnail {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        ext: String,
+    },
+    Text {
+        content: String,
+        truncated: bool,
+    },
+    Table {
+        sheets: Vec<SheetPreview>,
+        active_sheet: usize,
+    },
+    Zip {
+        entries: Vec<ZipPreviewEntry>,
+        total_entries: usize,
+        total_size: u64,
+    },
+    Unsupported {
+        ext: String,
+    },
     Error(String),
+}
+
+struct PreviewResult {
+    generation: u64,
+    content: PreviewContent,
 }
 
 pub struct PreviewCache {
     current_path: Option<PathBuf>,
     content: PreviewContent,
+    generation: u64,
+    tx: Sender<PreviewResult>,
+    rx: Receiver<PreviewResult>,
+    thumb_texture: Option<(u64, egui::TextureHandle)>,
 }
 
 impl Default for PreviewCache {
     fn default() -> Self {
+        let (tx, rx) = channel();
         Self {
             current_path: None,
             content: PreviewContent::Empty,
+            generation: 0,
+            tx,
+            rx,
+            thumb_texture: None,
         }
     }
 }
@@ -34,13 +97,67 @@ impl PreviewCache {
         &self.content
     }
 
-    pub fn invalidate(&mut self) {
-        self.current_path = None;
-        self.content = PreviewContent::Empty;
+    pub fn set_active_sheet(&mut self, idx: usize) {
+        if let PreviewContent::Table {
+            sheets,
+            active_sheet,
+        } = &mut self.content
+        {
+            if idx < sheets.len() {
+                *active_sheet = idx;
+            }
+        }
     }
 
-    /// 対象パスが変わった時だけファイルを読み込み、キャッシュを更新する。
-    pub fn update(&mut self, path: Option<&Path>) {
+    pub fn thumbnail_texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        let gen = self.generation;
+        if let PreviewContent::Thumbnail {
+            width,
+            height,
+            rgba,
+            ..
+        } = &self.content
+        {
+            let needs_upload = self
+                .thumb_texture
+                .as_ref()
+                .is_none_or(|(cached_gen, _)| *cached_gen != gen);
+            if needs_upload {
+                let image = egui::ColorImage::from_rgba_unmultiplied([*width, *height], rgba);
+                let handle = ctx.load_texture(
+                    format!("shell_thumb_{}", gen),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.thumb_texture = Some((gen, handle));
+            }
+            self.thumb_texture.as_ref().map(|(_, h)| h)
+        } else {
+            None
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.current_path = None;
+        self.content = PreviewContent::Empty;
+        self.thumb_texture = None;
+    }
+
+    /// バックグラウンドで完了したプレビュー読み込み結果を反映する
+    pub fn poll(&mut self) {
+        while let Ok(res) = self.rx.try_recv() {
+            if res.generation == self.generation {
+                self.content = res.content;
+                self.thumb_texture = None;
+            }
+        }
+    }
+
+    /// 対象パスが変わった時だけバックグラウンドで非同期読み込みを開始する
+    pub fn request_update(&mut self, path: Option<&Path>, rt: &Runtime, ctx: &egui::Context) {
+        self.poll();
+
         let same = match (&self.current_path, path) {
             (Some(a), Some(b)) => a.as_path() == b,
             (None, None) => true,
@@ -50,11 +167,30 @@ impl PreviewCache {
             return;
         }
 
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
         self.current_path = path.map(Path::to_path_buf);
-        self.content = match path {
-            None => PreviewContent::Empty,
-            Some(p) => load_preview_content(p),
-        };
+        self.thumb_texture = None;
+
+        match path {
+            None => {
+                self.content = PreviewContent::Empty;
+            }
+            Some(p) => {
+                let path_buf = p.to_path_buf();
+                self.content = PreviewContent::Loading;
+                let tx = self.tx.clone();
+                let ctx_clone = ctx.clone();
+                rt.spawn_blocking(move || {
+                    let content = load_preview_content(&path_buf);
+                    let _ = tx.send(PreviewResult {
+                        generation: gen,
+                        content,
+                    });
+                    ctx_clone.request_repaint();
+                });
+            }
+        }
     }
 }
 
@@ -90,7 +226,12 @@ pub fn is_text_ext(ext: &str) -> bool {
             | "ini"
             | "cfg"
             | "log"
+            | "sql"
     )
+}
+
+pub fn is_excel_ext(ext: &str) -> bool {
+    matches!(ext, "xlsx" | "xls" | "xlsm" | "xlsb" | "ods")
 }
 
 pub fn load_preview_content(path: &Path) -> PreviewContent {
@@ -112,11 +253,47 @@ pub fn load_preview_content(path: &Path) -> PreviewContent {
         return PreviewContent::Image { uri };
     }
 
+    if ext == "zip" {
+        return read_zip_preview(path);
+    }
+
+    if ext == "csv" || ext == "tsv" {
+        let sep = if ext == "tsv" { '\t' } else { ',' };
+        return read_delimited_table_preview(path, sep);
+    }
+
+    if is_excel_ext(&ext) {
+        return read_excel_preview(path);
+    }
+
+    if ext == "docx" {
+        return read_docx_preview(path);
+    }
+
     if is_text_ext(&ext) {
         return read_text_preview(path, MAX_TEXT_PREVIEW_BYTES);
     }
 
+    // PDF / PowerPoint / 動画などは Windows Shell サムネイルを試みる
+    #[cfg(windows)]
+    if let Some((width, height, rgba)) = load_windows_shell_thumbnail(path, 512) {
+        return PreviewContent::Thumbnail {
+            width,
+            height,
+            rgba,
+            ext,
+        };
+    }
+
     PreviewContent::Unsupported { ext }
+}
+
+fn decode_text_bytes(buf: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(buf) {
+        return s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string();
+    }
+    let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(buf);
+    decoded.into_owned()
 }
 
 pub fn read_text_preview(path: &Path, max_bytes: usize) -> PreviewContent {
@@ -141,8 +318,352 @@ pub fn read_text_preview(path: &Path, max_bytes: usize) -> PreviewContent {
         return PreviewContent::Error("バイナリファイルのためプレビューできません。".to_string());
     }
 
-    let content = String::from_utf8_lossy(&buf).into_owned();
+    let content = decode_text_bytes(&buf);
     PreviewContent::Text { content, truncated }
+}
+
+pub fn read_zip_preview(path: &Path) -> PreviewContent {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return PreviewContent::Error(format!("ZIP 読み込み失敗: {}", e)),
+    };
+    let mut archive = match ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => return PreviewContent::Error(format!("無効な ZIP です: {}", e)),
+    };
+
+    let total_entries = archive.len();
+    let mut entries = Vec::with_capacity(total_entries.min(MAX_ZIP_ENTRIES));
+    let mut total_size = 0u64;
+
+    for i in 0..total_entries {
+        if let Ok(entry) = archive.by_index(i) {
+            total_size = total_size.saturating_add(entry.size());
+            if entries.len() < MAX_ZIP_ENTRIES {
+                entries.push(ZipPreviewEntry {
+                    name: decode_zip_entry_name(entry.name_raw()),
+                    is_dir: entry.is_dir(),
+                    size: entry.size(),
+                });
+            }
+        }
+    }
+
+    PreviewContent::Zip {
+        entries,
+        total_entries,
+        total_size,
+    }
+}
+
+/// 引用符対応のシンプルな CSV / TSV 行パーサ
+pub fn parse_delimited_line(line: &str, sep: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' && current.is_empty() {
+            in_quotes = true;
+        } else if c == sep {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+pub fn read_delimited_table_preview(path: &Path, sep: char) -> PreviewContent {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return PreviewContent::Error(format!("読み込み失敗: {}", e)),
+    };
+    let mut buf = Vec::with_capacity(64 * 1024);
+    if let Err(e) = file
+        .by_ref()
+        .take(MAX_TEXT_PREVIEW_BYTES as u64)
+        .read_to_end(&mut buf)
+    {
+        return PreviewContent::Error(format!("読み込み失敗: {}", e));
+    }
+
+    let text = decode_text_bytes(&buf);
+    let mut rows = Vec::new();
+    let mut total_rows = 0usize;
+    let mut max_cols = 0usize;
+
+    for raw_line in text.lines() {
+        total_rows += 1;
+        if rows.len() < MAX_TABLE_ROWS {
+            let mut cols = parse_delimited_line(raw_line, sep);
+            max_cols = max_cols.max(cols.len());
+            if cols.len() > MAX_TABLE_COLS {
+                cols.truncate(MAX_TABLE_COLS);
+            }
+            rows.push(cols);
+        }
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Table")
+        .to_string();
+
+    PreviewContent::Table {
+        sheets: vec![SheetPreview {
+            name,
+            rows,
+            total_rows,
+            total_cols: max_cols,
+        }],
+        active_sheet: 0,
+    }
+}
+
+fn format_excel_cell(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.clone(),
+        Data::Int(i) => i.to_string(),
+        Data::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                format!("{}", f)
+            }
+        }
+        Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Data::DateTime(dt) => format!("{}", dt),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
+        Data::Error(e) => format!("#{:?}", e),
+    }
+}
+
+pub fn read_excel_preview(path: &Path) -> PreviewContent {
+    let mut workbook = match open_workbook_auto(path) {
+        Ok(wb) => wb,
+        Err(e) => return PreviewContent::Error(format!("Excel 読み込み失敗: {}", e)),
+    };
+
+    let sheet_names: Vec<String> = workbook
+        .sheet_names()
+        .into_iter()
+        .take(MAX_EXCEL_SHEETS)
+        .collect();
+
+    let mut sheets = Vec::new();
+    for name in sheet_names {
+        if let Ok(range) = workbook.worksheet_range(&name) {
+            let (total_rows, total_cols) = range.get_size();
+            let mut rows = Vec::new();
+            for row in range.rows().take(MAX_TABLE_ROWS) {
+                let cells: Vec<String> = row
+                    .iter()
+                    .take(MAX_TABLE_COLS)
+                    .map(format_excel_cell)
+                    .collect();
+                rows.push(cells);
+            }
+            sheets.push(SheetPreview {
+                name,
+                rows,
+                total_rows,
+                total_cols,
+            });
+        }
+    }
+
+    if sheets.is_empty() {
+        PreviewContent::Error("表示可能なシートが見つかりません。".to_string())
+    } else {
+        PreviewContent::Table {
+            sheets,
+            active_sheet: 0,
+        }
+    }
+}
+
+/// `.docx` の `word/document.xml` から段落テキストを抜粋する
+pub fn extract_docx_text_from_xml(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..gt];
+        rest = &rest[gt + 1..];
+
+        if tag == "/w:p" || tag.starts_with("w:br") {
+            out.push('\n');
+        } else if tag.starts_with("w:tab") {
+            out.push('\t');
+        } else if tag == "w:t" || tag.starts_with("w:t ") {
+            if let Some(end) = rest.find("</w:t>") {
+                let text = &rest[..end];
+                out.push_str(&unescape_xml_entities(text));
+                rest = &rest[end + 6..];
+            }
+        }
+    }
+
+    out.trim().to_string()
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+pub fn read_docx_preview(path: &Path) -> PreviewContent {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return PreviewContent::Error(format!("Word 読み込み失敗: {}", e)),
+    };
+    let mut archive = match ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => return PreviewContent::Error(format!("無効な docx です: {}", e)),
+    };
+    let mut doc_xml = match archive.by_name("word/document.xml") {
+        Ok(f) => f,
+        Err(_) => return PreviewContent::Error("word/document.xml が見つかりません。".to_string()),
+    };
+
+    let mut xml_str = String::new();
+    if let Err(e) = doc_xml
+        .by_ref()
+        .take((MAX_TEXT_PREVIEW_BYTES * 2) as u64)
+        .read_to_string(&mut xml_str)
+    {
+        return PreviewContent::Error(format!("Word XML 読み込み失敗: {}", e));
+    }
+
+    let content = extract_docx_text_from_xml(&xml_str);
+    if content.is_empty() {
+        PreviewContent::Text {
+            content: "(テキスト内容が空です)".to_string(),
+            truncated: false,
+        }
+    } else {
+        PreviewContent::Text {
+            content,
+            truncated: false,
+        }
+    }
+}
+
+/// Windows Shell (`IShellItemImageFactory`) で PDF / 動画 / Office 等のサムネイルを RGBA 取得する
+#[cfg(windows)]
+fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, usize, Vec<u8>)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbitmap = factory
+            .GetImage(
+                SIZE {
+                    cx: max_size,
+                    cy: max_size,
+                },
+                SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+
+        let mut bmp = BITMAP::default();
+        let got = GetObjectW(
+            hbitmap,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        );
+        if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            let _ = DeleteObject(hbitmap);
+            return None;
+        }
+
+        let w = bmp.bmWidth as usize;
+        let h = bmp.bmHeight as usize;
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bmp.bmWidth,
+                biHeight: -bmp.bmHeight, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut pixels = vec![0u8; w * h * 4];
+        let hdc = CreateCompatibleDC(None);
+        let lines = GetDIBits(
+            hdc,
+            hbitmap,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(hdc);
+        let _ = DeleteObject(hbitmap);
+
+        if lines == 0 {
+            return None;
+        }
+
+        // BGRA -> RGBA（一部サムネイルは alpha=0 のため不透明補正）
+        let all_alpha_zero = pixels.chunks_exact(4).all(|px| px[3] == 0);
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if all_alpha_zero {
+                px[3] = 255;
+            }
+        }
+
+        Some((w, h, pixels))
+    }
 }
 
 #[cfg(test)]
@@ -168,10 +689,20 @@ mod tests {
     }
 
     #[test]
-    fn preview_cache_reuses_loaded_content() {
-        let mut cache = PreviewCache::default();
-        assert_eq!(cache.content(), &PreviewContent::Empty);
-        cache.update(None);
+    fn parse_delimited_line_handles_quotes_and_commas() {
+        let fields = parse_delimited_line("\"Hello, World\",123,\"He said \"\"Hi\"\"\"", ',');
+        assert_eq!(fields, vec!["Hello, World", "123", "He said \"Hi\""]);
+    }
+
+    #[test]
+    fn extract_docx_text_parses_paragraphs_and_entities() {
+        let xml = r#"<w:document><w:body><w:p><w:r><w:t>Hello &amp; World</w:t></w:r></w:p><w:p><w:r><w:t>2行目</w:t></w:r></w:p></w:body></w:document>"#;
+        assert_eq!(extract_docx_text_from_xml(xml), "Hello & World\n2行目");
+    }
+
+    #[test]
+    fn preview_cache_starts_empty() {
+        let cache = PreviewCache::default();
         assert_eq!(cache.content(), &PreviewContent::Empty);
     }
 }

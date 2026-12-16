@@ -5,6 +5,51 @@ use crate::app::FilerApp;
 use crate::lane::Lane;
 use crate::types::{FileOpAction, FilterMode, PaletteMode, SortMode, ViewMode};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathCopyKind {
+    Full,
+    Quoted,
+    FileName,
+    ParentDir,
+    Posix,
+}
+
+/// 選択パス群を指定形式のクリップボード用文字列に整形する
+pub fn format_paths_for_copy(paths: &[PathBuf], kind: PathCopyKind) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let s = match kind {
+            PathCopyKind::Full => p.to_string_lossy().into_owned(),
+            PathCopyKind::Quoted => format!("\"{}\"", p.to_string_lossy()),
+            PathCopyKind::FileName => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            PathCopyKind::ParentDir => p
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            PathCopyKind::Posix => p.to_string_lossy().replace('\\', "/"),
+        };
+        if kind == PathCopyKind::ParentDir && lines.contains(&s) {
+            continue;
+        }
+        lines.push(s);
+    }
+    lines.join("\n")
+}
+
+/// アドレスバー入力の前後空白と引用符 `"` を取り除いて PathBuf 化する
+pub fn normalize_address_input(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    PathBuf::from(unquoted)
+}
+
 #[derive(Default)]
 pub struct FrameActions {
     pub deferred_load: Option<(usize, PathBuf)>,
@@ -12,52 +57,12 @@ pub struct FrameActions {
     pub deferred_file_op: Option<FileOpAction>,
 }
 
-/// カラム幅のリサイズを隣接カラムと調和させて適用する純粋関数
+/// カラム幅のリサイズを対象カラムへ直接適用する（最小80px・最大1200px）
+/// 合計幅を固定しないため、縮小時に右端カラムが画面内へ確実に戻る。
 pub fn apply_column_resize(lane: &mut Lane, c_idx: usize, delta: f32) {
-    if lane.columns.len() < 2 || c_idx >= lane.columns.len() {
-        return;
-    }
-    if delta > 0.0 {
-        let mut d = delta;
-        let mut i = c_idx + 1;
-        while i < lane.columns.len() && d > 0.0 {
-            let space = (lane.columns[i].width - 50.0).max(0.0);
-            let consume = d.min(space);
-            lane.columns[i].width -= consume;
-            lane.columns[i].is_manual_width = true;
-            d -= consume;
-            i += 1;
-        }
-        if c_idx > 0 {
-            let mut i = (c_idx as i32) - 1;
-            while i >= 0 && d > 0.0 {
-                let space = (lane.columns[i as usize].width - 50.0).max(0.0);
-                let consume = d.min(space);
-                lane.columns[i as usize].width -= consume;
-                lane.columns[i as usize].is_manual_width = true;
-                d -= consume;
-                i -= 1;
-            }
-        }
-        let actual_expand = delta - d;
-        if actual_expand > 0.0 {
-            lane.columns[c_idx].width += actual_expand;
-            lane.columns[c_idx].is_manual_width = true;
-        }
-    } else if delta < 0.0 {
-        let can_shrink = (lane.columns[c_idx].width - 50.0).max(0.0);
-        let actual_shrink = (-delta).min(can_shrink);
-        if actual_shrink > 0.0 {
-            lane.columns[c_idx].width -= actual_shrink;
-            lane.columns[c_idx].is_manual_width = true;
-            if c_idx + 1 < lane.columns.len() {
-                lane.columns[c_idx + 1].width += actual_shrink;
-                lane.columns[c_idx + 1].is_manual_width = true;
-            } else if c_idx > 0 {
-                lane.columns[c_idx - 1].width += actual_shrink;
-                lane.columns[c_idx - 1].is_manual_width = true;
-            }
-        }
+    if let Some(col) = lane.columns.get_mut(c_idx) {
+        col.width = (col.width + delta).clamp(80.0, 1200.0);
+        col.is_manual_width = true;
     }
 }
 
@@ -164,12 +169,35 @@ pub fn handle_global_shortcuts(
         app.mark_session_dirty();
     }
 
-    // モーダルダイアログ・パレット・リネーム・テキスト入力中はファイル操作・単一キーを抑制
-    if app.has_modal_dialog()
-        || app.palette_open
-        || app.renaming_path.is_some()
-        || ctx.wants_keyboard_input()
-    {
+    // モーダルダイアログ・パレット・リネーム中は以下のショートカットを抑制
+    if app.has_modal_dialog() || app.palette_open || app.renaming_path.is_some() {
+        return;
+    }
+
+    // プレビューペイン開閉 (Alt+P) / アドレスバーへフォーカス (Alt+D)
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::ALT,
+            egui::Key::P,
+        ))
+    }) {
+        app.toggle_preview();
+        return;
+    }
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::ALT,
+            egui::Key::D,
+        ))
+    }) {
+        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+            app.focus_address_bar_lane_idx = Some(l_idx);
+        }
+        return;
+    }
+
+    // テキスト入力中はファイル操作・単一キーを抑制
+    if ctx.wants_keyboard_input() {
         return;
     }
 
@@ -185,7 +213,7 @@ pub fn handle_global_shortcuts(
             .tabs
             .get(active_tab_idx)
             .and_then(|t| t.lanes.last())
-            .map(|l| PathBuf::from(&l.path_input))
+            .map(|l| l.root_path())
             .unwrap_or_else(|| PathBuf::from("C:\\"));
         app.add_lane_to_active_tab(path);
     }
@@ -243,7 +271,19 @@ pub fn handle_global_shortcuts(
 
     // ファイル操作ショートカット（重複を解消して一本化）
     if let Some((l_idx, c_idx)) = resolve_target_column(app) {
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
+            let mut paths = collect_selected_paths(app, l_idx, c_idx);
+            paths.sort();
+            if paths.is_empty() {
+                if let Some(dir) = first_section_path(app, l_idx, c_idx) {
+                    paths.push(dir);
+                }
+            }
+            if !paths.is_empty() {
+                let text = format_paths_for_copy(&paths, PathCopyKind::Full);
+                ctx.copy_text(text);
+            }
+        } else if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::C)) {
             let paths = collect_selected_paths(app, l_idx, c_idx);
             if !paths.is_empty() {
                 actions.deferred_file_op = Some(FileOpAction::Copy(paths));
@@ -278,7 +318,7 @@ pub fn handle_global_shortcuts(
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
-                app.renaming_path = Some((path, name));
+                app.renaming_path = Some((path, name, true));
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -293,14 +333,66 @@ pub fn handle_global_shortcuts(
         }
     }
 
-    // ホバー中カラムに対するホイールリサイズ・ソート/フィルタ切替
+    // お気に入りトグル (F): ホバー中またはアクティブなカラムのフォルダを登録/解除
+    if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::F)) {
+        if let Some((l_idx, c_idx)) = app
+            .hovered_lane_idx
+            .zip(app.hovered_col_idx)
+            .or_else(|| resolve_or_default_column(app))
+        {
+            if let Some(dir) = first_section_path(app, l_idx, c_idx) {
+                app.quick_access.toggle_favorite(dir);
+                app.quick_access.save();
+            }
+        }
+    }
+
+    // ホバー中（またはアクティブ）カラムの絞り込み窓を開く (/)
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
+        if let Some((l_idx, c_idx)) = app
+            .hovered_lane_idx
+            .zip(app.hovered_col_idx)
+            .or_else(|| resolve_or_default_column(app))
+        {
+            if let Some(col) = app
+                .tabs
+                .get_mut(active_tab_idx)
+                .and_then(|t| t.lanes.get_mut(l_idx))
+                .and_then(|l| l.columns.get_mut(c_idx))
+            {
+                col.filter_open = true;
+                app.focus_col_filter = Some((l_idx, c_idx));
+                return;
+            }
+        }
+    }
+
+    // ホバー中カラムに対するホイールリサイズ・左右スクロール・ソート/フィルタ切替
     if let (Some(l_idx), Some(c_idx)) = (app.hovered_lane_idx, app.hovered_col_idx) {
         let is_ctrl = ctx.input(|i| i.modifiers.ctrl);
         let is_shift = ctx.input(|i| i.modifiers.shift);
+        let is_alt = ctx.input(|i| i.modifiers.alt);
         let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
         let zoom_delta = ctx.input(|i| i.zoom_delta());
 
-        if is_ctrl {
+        if is_alt && !is_ctrl && !is_shift {
+            let raw_scroll = ctx.input(|i| i.raw_scroll_delta);
+            let delta = if scroll_delta.y != 0.0 {
+                scroll_delta.y
+            } else if raw_scroll.y != 0.0 {
+                raw_scroll.y
+            } else {
+                scroll_delta.x
+            };
+            if delta != 0.0 {
+                if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+                    if let Some(lane) = tab.lanes.get_mut(l_idx) {
+                        // ホイール下で右へ、ホイール上で左へスクロール
+                        lane.h_scroll_offset = (lane.h_scroll_offset - delta * 1.5).max(0.0);
+                    }
+                }
+            }
+        } else if is_ctrl {
             let raw_scroll = ctx.input(|i| i.raw_scroll_delta);
             let delta = if zoom_delta != 1.0 {
                 (zoom_delta - 1.0) * 300.0
@@ -336,6 +428,8 @@ pub fn handle_global_shortcuts(
                             if let Some(sec) = col.sections.get_mut(0) {
                                 if let Some(parent) = sec.path.parent().map(PathBuf::from) {
                                     sec.clear_for_reload(Some(parent.clone()));
+                                    col.filter_query.clear();
+                                    col.filter_open = false;
                                     actions.deferred_load = Some((lane_id, parent));
                                     changed = true;
                                 }
@@ -410,8 +504,11 @@ fn navigate_vertical(app: &mut FilerApp, delta: isize) {
         let sort_mode = col.sort_mode;
         let sort_desc = col.sort_desc;
         let filter_mode = col.filter_mode;
+        let filter_query = col.filter_query.clone();
         let sec = col.sections.first_mut()?;
-        let indices = sec.display_indices(sort_mode, sort_desc, filter_mode).to_vec();
+        let indices = sec
+            .display_indices(sort_mode, sort_desc, filter_mode, &filter_query)
+            .to_vec();
         if indices.is_empty() {
             return None;
         }
@@ -459,8 +556,11 @@ fn navigate_right(app: &mut FilerApp) {
         let sort_mode = col.sort_mode;
         let sort_desc = col.sort_desc;
         let filter_mode = col.filter_mode;
+        let filter_query = col.filter_query.clone();
         let sec = col.sections.first_mut()?;
-        let indices = sec.display_indices(sort_mode, sort_desc, filter_mode).to_vec();
+        let indices = sec
+            .display_indices(sort_mode, sort_desc, filter_mode, &filter_query)
+            .to_vec();
         let entry_idx = *indices.first()?;
         col.last_selected_idx = Some(0);
         Some(sec.entries.get(entry_idx)?.path.clone())
@@ -499,7 +599,7 @@ fn navigate_parent_dir(app: &mut FilerApp) {
         .tabs
         .get(app.active_tab_idx)
         .and_then(|t| t.lanes.get(l_idx))
-        .and_then(|l| PathBuf::from(&l.path_input).parent().map(PathBuf::from));
+        .and_then(|l| l.root_path().parent().map(PathBuf::from));
     if let Some(p) = parent {
         app.change_lane_path(l_idx, p);
         app.active_lane_idx = Some(l_idx);
@@ -520,7 +620,7 @@ mod tests {
     use crate::lane::{Column, Section};
 
     #[test]
-    fn column_resize_preserves_total_width_and_min_bound() {
+    fn column_resize_adjusts_target_within_bounds() {
         let mut lane = Lane::new(0, PathBuf::from("C:\\"));
         let mut c0 = Column::new(vec![Section::new(PathBuf::from("C:\\"))]);
         let mut c1 = Column::new(vec![Section::new(PathBuf::from("C:\\a"))]);
@@ -531,11 +631,50 @@ mod tests {
 
         apply_column_resize(&mut lane, 0, 50.0);
         assert_eq!(lane.columns[0].width, 250.0);
-        assert_eq!(lane.columns[1].width, 150.0);
+        assert_eq!(lane.columns[1].width, 200.0);
 
-        // 下限50pxを割らないこと
-        apply_column_resize(&mut lane, 0, 500.0);
-        assert_eq!(lane.columns[1].width, 50.0);
-        assert_eq!(lane.columns[0].width, 350.0);
+        // 下限80pxを割らないこと
+        apply_column_resize(&mut lane, 0, -500.0);
+        assert_eq!(lane.columns[0].width, 80.0);
+    }
+
+    #[test]
+    fn format_paths_for_copy_supports_all_modes() {
+        let paths = vec![
+            PathBuf::from(r"C:\Work\My Docs\a.txt"),
+            PathBuf::from(r"C:\Work\My Docs\b.rs"),
+        ];
+        assert_eq!(
+            format_paths_for_copy(&paths, PathCopyKind::Full),
+            "C:\\Work\\My Docs\\a.txt\nC:\\Work\\My Docs\\b.rs"
+        );
+        assert_eq!(
+            format_paths_for_copy(&paths, PathCopyKind::Quoted),
+            "\"C:\\Work\\My Docs\\a.txt\"\n\"C:\\Work\\My Docs\\b.rs\""
+        );
+        assert_eq!(
+            format_paths_for_copy(&paths, PathCopyKind::FileName),
+            "a.txt\nb.rs"
+        );
+        assert_eq!(
+            format_paths_for_copy(&paths, PathCopyKind::ParentDir),
+            "C:\\Work\\My Docs"
+        );
+        assert_eq!(
+            format_paths_for_copy(&paths, PathCopyKind::Posix),
+            "C:/Work/My Docs/a.txt\nC:/Work/My Docs/b.rs"
+        );
+    }
+
+    #[test]
+    fn normalize_address_input_trims_spaces_and_quotes() {
+        assert_eq!(
+            normalize_address_input("  \"C:\\Program Files\\Test\"  "),
+            PathBuf::from("C:\\Program Files\\Test")
+        );
+        assert_eq!(
+            normalize_address_input("  C:\\Work  "),
+            PathBuf::from("C:\\Work")
+        );
     }
 }

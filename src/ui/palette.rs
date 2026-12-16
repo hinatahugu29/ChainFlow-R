@@ -36,6 +36,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                         let mut all_commands: Vec<(String, String)> = vec![
                             ("🔍 ChainFlow Search を開く".to_string(), "launch_search".to_string()),
                             ("💻 ターミナルで開く".to_string(), "launch_terminal".to_string()),
+                            ("👁 プレビューペイン切替 (Alt+P)".to_string(), "toggle_preview".to_string()),
                             ("📄 新規ファイル作成".to_string(), "create_file".to_string()),
                             ("📁 新規フォルダ作成".to_string(), "create_folder".to_string()),
                             ("✏ 名前変更 (F2)".to_string(), "rename".to_string()),
@@ -127,6 +128,10 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                         }
                                         close_palette = true;
                                     }
+                                    "toggle_preview" => {
+                                        app.toggle_preview();
+                                        close_palette = true;
+                                    }
                                     "create_file" => {
                                         app.palette_mode = PaletteMode::InputFileName {
                                             is_dir: false,
@@ -148,7 +153,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                                 .and_then(|n| n.to_str())
                                                 .unwrap_or("")
                                                 .to_string();
-                                            app.renaming_path = Some((path, name));
+                                            app.renaming_path = Some((path, name, true));
                                         }
                                         close_palette = true;
                                     }

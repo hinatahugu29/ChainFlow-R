@@ -13,7 +13,97 @@ use crate::types::{
 };
 use crate::undo::UndoRecord;
 
-/// 指定ディレクトリ内のエントリを同期列挙する（非同期ワーカーから呼び出す前提）
+#[cfg(windows)]
+fn filetime_to_formatted(ft: windows::Win32::Foundation::FILETIME) -> (String, i64) {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if ticks < WINDOWS_TO_UNIX_EPOCH_TICKS {
+        return ("----/--/-- --:--".to_string(), 0);
+    }
+    let unix_secs = ((ticks - WINDOWS_TO_UNIX_EPOCH_TICKS) / 10_000_000) as i64;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(unix_secs, 0)
+        .map(|utc| {
+            let local: DateTime<Local> = utc.into();
+            (local.format("%Y/%m/%d %H:%M").to_string(), unix_secs)
+        })
+        .unwrap_or_else(|| ("----/--/-- --:--".to_string(), unix_secs))
+}
+
+/// 指定ディレクトリ内のエントリを Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`) で
+/// 1 往復一括列挙する（SMB ネットワークドライブ高速化・`.lnk` 解決は後追い非同期に分離）。
+#[cfg(windows)]
+pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    let mut pattern: Vec<u16> = path.join("*").as_os_str().encode_wide().collect();
+    pattern.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+
+    let Ok(handle) = handle else {
+        return Vec::new();
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    loop {
+        let name_len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let os_name = OsString::from_wide(&data.cFileName[..name_len]);
+        let name = os_name.to_string_lossy().into_owned();
+
+        if name != "." && name != ".." {
+            let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+            let (modified, modified_ts) = filetime_to_formatted(data.ftLastWriteTime);
+            entries.push(DirEntry {
+                path: path.join(&os_name),
+                name,
+                is_dir,
+                size,
+                modified,
+                modified_ts,
+                resolved_dir_target: None,
+            });
+        }
+
+        let has_next = unsafe { FindNextFileW(handle, &mut data).is_ok() };
+        if !has_next {
+            break;
+        }
+    }
+
+    unsafe {
+        let _ = FindClose(handle);
+    }
+
+    entries
+}
+
+/// 指定ディレクトリ内のエントリを同期列挙する（非 Windows 用フォールバック）
+#[cfg(not(windows))]
 pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
     match std::fs::read_dir(path) {
         Ok(read_dir) => read_dir
@@ -38,11 +128,6 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
                         (dt.format("%Y/%m/%d %H:%M").to_string(), ts)
                     })
                     .unwrap_or_else(|| ("----/--/-- --:--".to_string(), 0));
-                let resolved_dir_target = if !is_dir {
-                    shortcut_lnk::resolve_lnk_dir_target(&entry_path)
-                } else {
-                    None
-                };
                 DirEntry {
                     name: e.file_name().to_string_lossy().to_string(),
                     path: entry_path,
@@ -50,7 +135,7 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
                     size,
                     modified,
                     modified_ts,
-                    resolved_dir_target,
+                    resolved_dir_target: None,
                 }
             })
             .collect(),
@@ -362,13 +447,42 @@ pub fn spawn_load_directory(
     lane_id: usize,
     path: PathBuf,
 ) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let entries = read_directory_entries(&path);
+        let lnk_paths: Vec<PathBuf> = entries
+            .iter()
+            .filter(|e| {
+                !e.is_dir
+                    && e.path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            })
+            .map(|e| e.path.clone())
+            .collect();
+
         let _ = tx.send(AppMessage::DirectoryLoaded {
             lane_id,
-            path,
+            path: path.clone(),
             entries,
         });
+
+        // `.lnk` ショートカットのフォルダ解決は一覧表示をブロックせず後追いで解決する
+        if !lnk_paths.is_empty() {
+            let mut resolved = Vec::new();
+            for lnk in lnk_paths {
+                if let Some(target_dir) = shortcut_lnk::resolve_lnk_dir_target(&lnk) {
+                    resolved.push((lnk, target_dir));
+                }
+            }
+            if !resolved.is_empty() {
+                let _ = tx.send(AppMessage::LnkTargetsResolved {
+                    lane_id,
+                    dir_path: path,
+                    resolved,
+                });
+            }
+        }
     });
 }
 

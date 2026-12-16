@@ -1,7 +1,11 @@
 pub mod app;
+pub mod archive;
+pub mod dir_cache;
+pub mod dir_watcher;
 pub mod drag_handler;
 pub mod file_ops;
 pub mod lane;
+pub mod pdf_convert;
 pub mod preview;
 pub mod search;
 pub mod session;

@@ -175,8 +175,9 @@ impl IDropSource_Impl for DropSource {
     }
 }
 
-/// 指定したパス群の外部へのドラッグ＆ドロップを開始する
-pub fn start_drag_out(paths: Vec<PathBuf>) {
+/// 指定したパス群の外部へのドラッグ＆ドロップを開始する。
+/// `allow_move` が `false` の場合は安全のため常にコピー（`DROPEFFECT_COPY`）のみを許可する。
+pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
     if paths.is_empty() { return; }
 
     // OLEを初期化（DnDに必須）
@@ -184,13 +185,18 @@ pub fn start_drag_out(paths: Vec<PathBuf>) {
 
     let data_object: IDataObject = DataObject { paths }.into();
     let drop_source: IDropSource = DropSource.into();
+    let allowed = if allow_move {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
+    };
 
     unsafe {
         let mut _effect = DROPEFFECT::default();
         let _ = DoDragDrop(
             &data_object,
             &drop_source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            allowed,
             &mut _effect,
         );
     }

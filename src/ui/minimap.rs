@@ -23,7 +23,9 @@ pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: 
                 for (lane_idx, lane) in active_tab.lanes.iter().enumerate() {
                     let lane_h = (lane.height + 8.0) * scale;
                     let color = if prev_hovered_lane == Some(lane_idx) {
-                        egui::Color32::from_rgb(0, 100, 180)
+                        egui::Color32::from_rgb(0, 140, 230)
+                    } else if active_tab.last_active_lane_idx == lane_idx {
+                        egui::Color32::from_rgb(0, 85, 150)
                     } else {
                         egui::Color32::from_gray(60)
                     };

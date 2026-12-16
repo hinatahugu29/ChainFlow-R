@@ -1,5 +1,5 @@
 use eframe::egui;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -7,9 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
+use crate::archive;
+use crate::dir_cache::DirCache;
+use crate::dir_watcher::DirWatcher;
 use crate::drag_handler;
 use crate::file_ops;
 use crate::lane::{Column, Lane, Section, Tab};
+use crate::pdf_convert;
 use crate::preview::PreviewCache;
 use crate::session;
 use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameActions};
@@ -41,6 +45,10 @@ pub struct FilerApp {
     pub external_tools: Vec<ExternalTool>,
     pub recent_paths: Vec<PathBuf>,
     pub hidden_deleted_paths: HashSet<PathBuf>,
+    pub dir_cache: DirCache,
+    pub dir_watcher: DirWatcher,
+    pub path_is_dir_cache: HashMap<PathBuf, bool>,
+    was_window_focused: bool,
 
     // ドラッグ＆ドロップ関連
     pub dragging_paths: Option<Vec<PathBuf>>,
@@ -50,7 +58,8 @@ pub struct FilerApp {
 
     // ファイル操作
     pub clipboard: Option<Clipboard>,
-    pub renaming_path: Option<(PathBuf, String)>,
+    /// `(対象パス, 編集文字列, 初回フォーカス要求フラグ)`
+    pub renaming_path: Option<(PathBuf, String, bool)>,
     pub last_errors: Vec<String>,
     pub pending_transfer: Option<PendingTransfer>,
     pub confirm_permanent_delete: Option<Vec<PathBuf>>,
@@ -75,6 +84,8 @@ pub struct FilerApp {
     // 遅延処理用アクション（UIクロージャ内からの変更用）
     pub next_path_change: Option<(usize, PathBuf)>,
     pub next_selection: Option<(usize, usize, usize, Vec<PathBuf>, bool, bool)>,
+    pub focus_address_bar_lane_idx: Option<usize>,
+    pub focus_col_filter: Option<(usize, usize)>,
 
     // セッション自動保存のダーティ管理（毎フレーム書き込み防止）
     session_dirty: bool,
@@ -94,7 +105,7 @@ impl FilerApp {
         let standard_folders = session::collect_standard_folders();
         let drives = session::collect_drives();
         let external_tools = tools::load_external_tools(Path::new(tools::TOOLS_FILE));
-        let (tabs, active_tab_idx, next_lane_id, recent_paths) =
+        let (tabs, active_tab_idx, next_lane_id, recent_paths, show_preview) =
             session::load_tabs_or_default(Path::new(session::SESSION_FILE), default_root);
 
         let mut app = Self {
@@ -115,6 +126,10 @@ impl FilerApp {
             external_tools,
             recent_paths,
             hidden_deleted_paths: HashSet::new(),
+            dir_cache: DirCache::default(),
+            dir_watcher: DirWatcher::new(cc.egui_ctx.clone()),
+            path_is_dir_cache: HashMap::new(),
+            was_window_focused: true,
             dragging_paths: None,
             fav_drag_idx: None,
             fav_drop_target_idx: None,
@@ -133,12 +148,14 @@ impl FilerApp {
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
             palette_selected_idx: 0,
-            show_preview: true,
+            show_preview,
             preview_path: None,
             preview_cache: PreviewCache::default(),
             show_quick_look: false,
             next_path_change: None,
             next_selection: None,
+            focus_address_bar_lane_idx: None,
+            focus_col_filter: None,
             session_dirty: false,
             last_session_dirty_at: None,
         };
@@ -152,11 +169,17 @@ impl FilerApp {
         self.last_session_dirty_at = Some(Instant::now());
     }
 
+    pub fn toggle_preview(&mut self) {
+        self.show_preview = !self.show_preview;
+        self.mark_session_dirty();
+    }
+
     pub fn save_session_now(&mut self) {
         session::save_session_file(
             &self.tabs,
             self.active_tab_idx,
             &self.recent_paths,
+            self.show_preview,
             Path::new(session::SESSION_FILE),
         );
         self.session_dirty = false;
@@ -185,6 +208,23 @@ impl FilerApp {
     }
 
     pub fn load_directory_for_section(&mut self, lane_id: usize, path: PathBuf) {
+        // キャッシュがあれば即座に反映し、裏で最新一覧を再検証する (Stale-While-Revalidate)
+        if let Some(mut cached) = self.dir_cache.get(&path) {
+            if !self.hidden_deleted_paths.is_empty() {
+                cached.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
+            }
+            for tab in &mut self.tabs {
+                if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
+                    for col in &mut lane.columns {
+                        if let Some(sec) = col.sections.iter_mut().find(|s| s.path == path) {
+                            sec.set_entries(cached);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lane_id, path);
     }
 
@@ -204,11 +244,87 @@ impl FilerApp {
         }
     }
 
+    /// UI 描画中に毎フレーム `is_dir()`（SMB I/O）が走らないよう結果をキャッシュして返す
+    pub fn cached_is_dir(&mut self, path: &Path) -> bool {
+        if let Some(&is_dir) = self.path_is_dir_cache.get(path) {
+            return is_dir;
+        }
+        let is_dir = path.is_dir();
+        self.path_is_dir_cache.insert(path.to_path_buf(), is_dir);
+        is_dir
+    }
+
     pub fn force_refresh_all(&mut self) {
         // F5 時は伏せていたパスも実体の有無を確かめ直して再表示を許可する
         self.hidden_deleted_paths.retain(|p| !p.exists());
+        self.dir_cache.invalidate_all();
+        self.dir_watcher.clear_failed();
+        self.path_is_dir_cache.clear();
         self.preview_cache.invalidate();
         self.reload_all_sections();
+    }
+
+    /// 指定レーン内のセクションをキャッシュ破棄して再読み込みする
+    pub fn refresh_lane(&mut self, lane_idx: usize) {
+        let mut loads = Vec::new();
+        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get(lane_idx) {
+                for col in &lane.columns {
+                    for sec in &col.sections {
+                        loads.push((lane.id, sec.path.clone()));
+                    }
+                }
+            }
+        }
+        for (_, p) in &loads {
+            self.dir_cache.invalidate(p);
+        }
+        self.hidden_deleted_paths.retain(|p| !p.exists());
+        for (lid, p) in loads {
+            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lid, p);
+        }
+    }
+
+    /// アクティブタブで開いている全セクションを裏で静かに再取得する（フォーカス復帰時用）
+    fn refresh_active_tab_silently(&mut self) {
+        let mut loads = Vec::new();
+        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+            for lane in &tab.lanes {
+                for col in &lane.columns {
+                    for sec in &col.sections {
+                        loads.push((lane.id, sec.path.clone()));
+                    }
+                }
+            }
+        }
+        for (lid, p) in loads {
+            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lid, p);
+        }
+    }
+
+    fn poll_filesystem_watcher(&mut self, ctx: &egui::Context) {
+        let mut open_dirs = HashSet::new();
+        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+            for lane in &tab.lanes {
+                for col in &lane.columns {
+                    for sec in &col.sections {
+                        open_dirs.insert(sec.path.clone());
+                    }
+                }
+            }
+        }
+        self.dir_watcher.sync_watched_dirs(&open_dirs);
+
+        let (changed_dirs, has_pending) = self.dir_watcher.poll_changed_dirs();
+        if !changed_dirs.is_empty() {
+            for dir in &changed_dirs {
+                self.dir_cache.invalidate(dir);
+            }
+            self.reload_affected_sections(&changed_dirs);
+        }
+        if has_pending {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 
     pub fn trigger_undo(&mut self) {
@@ -285,9 +401,17 @@ impl FilerApp {
         let lane_id = self.next_lane_id;
         self.next_lane_id += 1;
         let lane = Lane::new_with_root(lane_id, path.clone());
+        let mut new_lane_idx = None;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             tab.lanes.push(lane);
+            let idx = tab.lanes.len() - 1;
+            tab.last_active_lane_idx = idx;
+            new_lane_idx = Some(idx);
             tab.update_name();
+        }
+        if let Some(idx) = new_lane_idx {
+            self.active_lane_idx = Some(idx);
+            self.active_col_idx = Some(0);
         }
         self.load_directory_for_section(lane_id, path);
         self.mark_session_dirty();
@@ -299,10 +423,13 @@ impl FilerApp {
             if let Some(lane) = tab.lanes.get_mut(lane_idx) {
                 load_lid = Some(lane.id);
                 lane.navigate_to(new_path.clone());
+                tab.last_active_lane_idx = lane_idx;
             }
             tab.update_name();
         }
         if let Some(lid) = load_lid {
+            self.active_lane_idx = Some(lane_idx);
+            self.active_col_idx = Some(0);
             self.record_recent_path(&new_path);
             self.load_directory_for_section(lid, new_path);
             self.mark_session_dirty();
@@ -315,11 +442,14 @@ impl FilerApp {
             if let Some(lane) = tab.lanes.get_mut(lane_idx) {
                 if let Some(prev) = lane.go_back() {
                     target = Some((lane.id, prev));
+                    tab.last_active_lane_idx = lane_idx;
                 }
             }
             tab.update_name();
         }
         if let Some((lid, p)) = target {
+            self.active_lane_idx = Some(lane_idx);
+            self.active_col_idx = Some(0);
             self.load_directory_for_section(lid, p);
             self.mark_session_dirty();
         }
@@ -331,11 +461,14 @@ impl FilerApp {
             if let Some(lane) = tab.lanes.get_mut(lane_idx) {
                 if let Some(next) = lane.go_forward() {
                     target = Some((lane.id, next));
+                    tab.last_active_lane_idx = lane_idx;
                 }
             }
             tab.update_name();
         }
         if let Some((lid, p)) = target {
+            self.active_lane_idx = Some(lane_idx);
+            self.active_col_idx = Some(0);
             self.load_directory_for_section(lid, p);
             self.mark_session_dirty();
         }
@@ -358,8 +491,6 @@ impl FilerApp {
             if let Some(lane) = tab.lanes.get_mut(lane_idx) {
                 lane_id = lane.id;
                 if !multi_select {
-                    lane.columns.truncate(col_idx + 1);
-                    lane.selected_paths.truncate(col_idx + 1);
                     while lane.selected_paths.len() <= col_idx {
                         lane.selected_paths.push(HashSet::new());
                     }
@@ -384,7 +515,7 @@ impl FilerApp {
                 }
 
                 if let Some(selected_set) = lane.selected_paths.get(col_idx) {
-                    let mut new_sections = Vec::new();
+                    let mut new_dirs = Vec::new();
                     let mut sorted: Vec<_> = selected_set.iter().cloned().collect();
                     sorted.sort();
                     for path in sorted {
@@ -405,20 +536,42 @@ impl FilerApp {
                                 .or_else(|| crate::shortcut_lnk::resolve_lnk_dir_target(&path))
                         };
                         if let Some(dir) = target_dir {
-                            new_sections.push(Section::new(dir.clone()));
-                            load_targets.push(dir);
+                            new_dirs.push(dir);
                         }
                     }
-                    if !new_sections.is_empty() {
-                        if lane.columns.len() <= col_idx + 1 {
-                            lane.columns.push(Column::new(new_sections));
-                            lane.selected_paths.push(HashSet::new());
-                        } else {
-                            lane.columns[col_idx + 1].sections = new_sections;
+                    // フォルダが選ばれた時だけ右ペインを更新する。
+                    // ファイル選択や選択解除時は、既に開いている右ペインを消さずに維持する。
+                    if !new_dirs.is_empty() {
+                        let same_as_existing = lane
+                            .columns
+                            .get(col_idx + 1)
+                            .is_some_and(|next_col| {
+                                next_col.sections.len() == new_dirs.len()
+                                    && next_col
+                                        .sections
+                                        .iter()
+                                        .zip(new_dirs.iter())
+                                        .all(|(s, d)| &s.path == d)
+                            });
+
+                        if !same_as_existing {
+                            let new_sections: Vec<Section> =
+                                new_dirs.iter().cloned().map(Section::new).collect();
+                            load_targets.extend(new_dirs);
+                            if lane.columns.len() <= col_idx + 1 {
+                                lane.columns.push(Column::new(new_sections));
+                                lane.selected_paths.push(HashSet::new());
+                            } else {
+                                lane.columns.truncate(col_idx + 2);
+                                lane.selected_paths.truncate(col_idx + 2);
+                                lane.columns[col_idx + 1].sections = new_sections;
+                                lane.columns[col_idx + 1].filter_query.clear();
+                                lane.columns[col_idx + 1].filter_open = false;
+                                if let Some(next_sel) = lane.selected_paths.get_mut(col_idx + 1) {
+                                    next_sel.clear();
+                                }
+                            }
                         }
-                    } else if lane.columns.len() > col_idx + 1 {
-                        lane.columns.truncate(col_idx + 1);
-                        lane.selected_paths.truncate(col_idx + 1);
                     }
                 }
             }
@@ -487,6 +640,8 @@ impl FilerApp {
                         }
                     } else if tab.lanes.len() > 1 {
                         tab.lanes.remove(l_idx);
+                        tab.last_active_lane_idx =
+                            tab.last_active_lane_idx.min(tab.lanes.len().saturating_sub(1));
                     }
                 }
                 tab.update_name();
@@ -512,12 +667,36 @@ impl FilerApp {
                         }
                         entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
                     }
+                    self.dir_cache.insert(path.clone(), entries.clone());
                     for tab in &mut self.tabs {
                         if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
                             for col in &mut lane.columns {
                                 if let Some(sec) = col.sections.iter_mut().find(|s| s.path == path)
                                 {
-                                    sec.set_entries(entries);
+                                    if sec.is_loading || sec.entries != entries {
+                                        sec.set_entries(entries);
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                AppMessage::LnkTargetsResolved {
+                    lane_id,
+                    dir_path,
+                    resolved,
+                } => {
+                    self.dir_cache
+                        .apply_resolved_lnk_targets(&dir_path, &resolved);
+                    for tab in &mut self.tabs {
+                        if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
+                            for col in &mut lane.columns {
+                                if let Some(sec) =
+                                    col.sections.iter_mut().find(|s| s.path == dir_path)
+                                {
+                                    sec.apply_resolved_lnk_targets(&resolved);
                                     break;
                                 }
                             }
@@ -559,6 +738,7 @@ impl FilerApp {
                     // 移動元・削除対象を全タブ・全レーンから即座に伏せる（SMB ゴースト対策）
                     if !removed_paths.is_empty() {
                         let removed_set: HashSet<PathBuf> = removed_paths.into_iter().collect();
+                        self.dir_cache.remove_paths(&removed_set);
                         for p in &removed_set {
                             self.hidden_deleted_paths.insert(p.clone());
                         }
@@ -580,6 +760,9 @@ impl FilerApp {
                     }
                     if let Some(rec) = undo_record {
                         self.undo_stack.push(rec);
+                    }
+                    for dir in &affected_dirs {
+                        self.dir_cache.invalidate(dir);
                     }
                     self.preview_cache.invalidate();
                     self.reload_affected_sections(&affected_dirs);
@@ -761,6 +944,77 @@ impl FilerApp {
             FileOpAction::Reveal(path) => {
                 file_ops::reveal_path(&path);
             }
+            FileOpAction::ConvertToPdf(paths) => {
+                let targets = pdf_convert::filter_convertible_files(&paths);
+                if !targets.is_empty() {
+                    let op_id = self.next_op_id;
+                    self.next_op_id += 1;
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let total = targets.len();
+                    self.active_file_op = Some(ActiveFileOp {
+                        id: op_id,
+                        label: "PDF に変換中...".to_string(),
+                        completed: 0,
+                        total,
+                        current_item: "変換エンジンを起動中...".to_string(),
+                        cancel_flag: cancel_flag.clone(),
+                    });
+                    pdf_convert::spawn_convert_to_pdf(
+                        &self.rt,
+                        self.tx.clone(),
+                        op_id,
+                        cancel_flag,
+                        targets,
+                    );
+                }
+            }
+            FileOpAction::CompressToZip(paths) => {
+                if !paths.is_empty() {
+                    let op_id = self.next_op_id;
+                    self.next_op_id += 1;
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let total = paths.len();
+                    self.active_file_op = Some(ActiveFileOp {
+                        id: op_id,
+                        label: "ZIP に圧縮中...".to_string(),
+                        completed: 0,
+                        total,
+                        current_item: "準備中...".to_string(),
+                        cancel_flag: cancel_flag.clone(),
+                    });
+                    archive::spawn_compress_to_zip(
+                        &self.rt,
+                        self.tx.clone(),
+                        op_id,
+                        cancel_flag,
+                        paths,
+                    );
+                }
+            }
+            FileOpAction::ExtractZip(paths) => {
+                let targets = archive::filter_zip_files(&paths);
+                if !targets.is_empty() {
+                    let op_id = self.next_op_id;
+                    self.next_op_id += 1;
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let total = targets.len();
+                    self.active_file_op = Some(ActiveFileOp {
+                        id: op_id,
+                        label: "ZIP を展開中...".to_string(),
+                        completed: 0,
+                        total,
+                        current_item: "準備中...".to_string(),
+                        cancel_flag: cancel_flag.clone(),
+                    });
+                    archive::spawn_extract_zips(
+                        &self.rt,
+                        self.tx.clone(),
+                        op_id,
+                        cancel_flag,
+                        targets,
+                    );
+                }
+            }
         }
     }
 }
@@ -779,6 +1033,16 @@ impl eframe::App for FilerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close_during_op = true;
         }
+
+        // ウィンドウ復帰時の自動リフレッシュ（他アプリから戻ってきた瞬間に最新化）
+        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if !self.was_window_focused && is_focused {
+            self.refresh_active_tab_silently();
+        }
+        self.was_window_focused = is_focused;
+
+        // 開いているフォルダのリアルタイム監視イベントを処理
+        self.poll_filesystem_watcher(ctx);
 
         let mut actions = FrameActions::default();
 
@@ -810,6 +1074,12 @@ impl eframe::App for FilerApp {
         ui::preview_panel::show_quick_look(self, ctx);
         ui::dialogs::show_dialogs(self, ctx);
         ui::lane_view::show_drag_ghost(self, ctx);
+
+        // 全パネルのドロップ判定が完了した後に、未処理のドラッグ状態をクリアする
+        if self.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.dragging_paths = None;
+            self.sidebar_drop_hover = false;
+        }
 
         if let Some((l_idx, c_idx, delta)) = actions.deferred_column_resize.take() {
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {

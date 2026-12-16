@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use chainflow_r::search::SearchApp;
 use chainflow_r::ui::theme::setup_fonts;
@@ -12,10 +14,15 @@ fn main() -> eframe::Result<()> {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([900.0, 600.0])
+        .with_title("ChainFlow-R Search");
+    if let Some(icon) = win_chrome::load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
-            .with_title("ChainFlow-R Search"),
+        viewport,
         ..Default::default()
     };
 

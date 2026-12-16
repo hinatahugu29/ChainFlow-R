@@ -359,7 +359,7 @@ impl eframe::App for SearchApp {
                 self.request_filter(tab_id, q, s, ctx.clone());
             }
             if let Some(paths) = drag_req {
-                drag_handler::start_drag_out(paths);
+                drag_handler::start_drag_out(paths, false);
             }
         });
 

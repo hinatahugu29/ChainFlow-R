@@ -36,6 +36,13 @@ rayon = "1.10"
 unicode-normalization = "0.1"
 rfd = "0.14"
 raw-window-handle = "0.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
+calamine = "0.29"
+notify = "6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [[bin]]
 name = "filer"
@@ -44,3 +51,8 @@ path = "src/bin/filer.rs"
 [[bin]]
 name = "search"
 path = "src/bin/search.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
