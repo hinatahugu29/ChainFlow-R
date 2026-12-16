@@ -114,11 +114,15 @@ pub fn show_central_lanes(
                 };
                 let bucket_snapshot: HashSet<PathBuf> = tab.bucket.iter().cloned().collect();
                 let last_active_lane_idx = tab.last_active_lane_idx;
+                // 各レーンの幅をビューポート幅に固定する。あるレーンが少しはみ出しても
+                // 次のレーンの available_width に持ち越されて幅が累積しないようにする。
+                let lane_area_w = ui.available_width();
 
                 for (lane_idx, lane) in tab.lanes.iter_mut().enumerate() {
                     let is_lane_hovered = prev_hovered_lane == Some(lane_idx);
                     let is_lane_active = last_active_lane_idx == lane_idx;
                     ui.push_id(lane.id, |ui| {
+                        ui.set_max_width(lane_area_w);
                         ui.horizontal(|ui| {
                             let (bar_rect, _) = ui.allocate_at_least(
                                 egui::vec2(4.0, lane.height),

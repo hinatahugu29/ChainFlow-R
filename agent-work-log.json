@@ -435,5 +435,31 @@
     "uploaded_images": [],
     "notes": "ミニマップは中央パネルより先に描画されるため直前フレームの実測値を使用。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-17T00:10:00+09:00",
+    "user_request_summary": "レーンを増やすと右側のミニマップがまだ細くなってしまう不具合の再修正依頼（スクショ1枚添付）、確認後のコミットとPush依頼。",
+    "task_summary": "レーンヘッダのアドレス欄はみ出しと、その幅の累積による中央コンテンツのミニマップ被覆を修正",
+    "ai_interpretation": "つまり、ミニマップ自体は60pxのままだが、レーンごとに約7pxずつ右へはみ出す中央コンテンツが後から描画されてミニマップを覆っていたため、はみ出しの原因と累積の両方を断ちたいということですね。",
+    "status": "completed",
+    "duration_minutes": 20,
+    "files_changed": [
+      "src/ui/lane_view/header.rs",
+      "src/ui/lane_view/mod.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "header.rs のアドレス欄幅を「残り幅 − 星ボタン実測幅 − 間隔 − TextEdit余白」で計算するよう修正（従来は −30px の概算で不足）",
+      "lane_view/mod.rs で各レーンの最大幅をビューポート幅に固定し、はみ出しが後続レーンへ累積しないよう防御",
+      "全40テスト通過、cargo build --release 実行、ユーザーが実機でミニマップ表示を確認"
+    ],
+    "uploaded_images": [
+      {
+        "description": "レーン4本以上表示時の画面。レーン枠の右端が1本ごとに右へずれ、右端のミニマップが約14pxしか見えていない状態。",
+        "context": "不具合再現時のスクリーンショット"
+      }
+    ],
+    "notes": "origin/main へPush済み。",
+    "artifacts": []
   }
 ]

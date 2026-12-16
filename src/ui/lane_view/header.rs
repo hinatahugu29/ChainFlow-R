@@ -86,20 +86,34 @@ pub fn show_lane_header(
             lane.path_input = canonical_addr.clone();
         }
 
-        let addr_w = (ui.available_width() - 30.0).max(80.0);
-        let p_resp = ui.add(
-            egui::TextEdit::singleline(&mut lane.path_input)
-                .id(addr_id)
-                .desired_width(addr_w)
-                .hint_text("パスを入力 (Alt+D)"),
-        );
-
         let is_fav = quick_access.is_favorite(&canonical_path);
         let star_text = if is_fav {
             egui::RichText::new("★").color(egui::Color32::from_rgb(245, 200, 60))
         } else {
             egui::RichText::new("☆").weak()
         };
+
+        // アドレス欄の幅は「残り幅 − 星ボタン幅 − 間隔 − TextEdit の内側余白」で求める。
+        // 概算で多めに取るとレーンが右へはみ出し、その分が後続レーンに累積してミニマップを覆ってしまう。
+        let addr_margin = egui::Margin::symmetric(4.0, 2.0);
+        let star_galley_w = egui::WidgetText::from(star_text.clone())
+            .into_galley(ui, Some(false), f32::INFINITY, egui::TextStyle::Button)
+            .size()
+            .x;
+        let star_w = star_galley_w + ui.spacing().button_padding.x * 2.0;
+        let addr_w = (ui.available_width()
+            - star_w
+            - ui.spacing().item_spacing.x
+            - addr_margin.sum().x
+            - 1.0)
+            .max(80.0);
+        let p_resp = ui.add(
+            egui::TextEdit::singleline(&mut lane.path_input)
+                .id(addr_id)
+                .margin(addr_margin)
+                .desired_width(addr_w)
+                .hint_text("パスを入力 (Alt+D)"),
+        );
         let star_tip = if is_fav {
             "お気に入りから削除 (F)"
         } else {
