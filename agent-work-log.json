@@ -341,5 +341,99 @@
     "uploaded_images": [],
     "notes": "P0〜P5および作業ログを含めてorigin/mainへ同期完了。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T20:17:00+09:00",
+    "user_request_summary": "リモートリポジトリから最新変更をPullし、現在の状態を確認してほしいとの依頼。",
+    "task_summary": "origin/main の最新3コミットをPullし、変更内容とテスト通過を確認",
+    "ai_interpretation": "つまり、別環境等で更新されたリモート側の最新コードをローカルへ取り込み、内容の把握とローカル環境でのビルド・テスト健全性を確認してから次の作業へ進める状態にしたいということですね。",
+    "status": "completed",
+    "duration_minutes": 2,
+    "files_changed": [
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "git fetch origin および git pull --ff-only origin main で fcffb91..7b03c4a（3コミット）を取得",
+      "README.md および差分統計から追加機能（SMB高速列挙・LRUキャッシュ・リアルタイム監視・非同期リッチプレビュー・PDF/ZIPユーティリティ・Ctrl+A等）を確認",
+      "cargo test --all-targets を実行し、全38テストのパスとビルド正常性を確認",
+      "agent-work-log.json へ作業履歴を追記"
+    ],
+    "uploaded_images": [],
+    "notes": "最新コミットは 7b03c4a。警告ゼロ・全38テスト成功。次の作業指示を待つ状態。",
+    "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T21:27:00+09:00",
+    "user_request_summary": "最新のChainFlow-RをReleaseビルドしてほしいとの依頼。",
+    "task_summary": "cargo build --release による最適化バイナリの生成と確認",
+    "ai_interpretation": "つまり、Pullした最新コミット（7b03c4a）から実運用向けの最適化済み実行ファイル（filer.exe / search.exe）を生成したいということですね。",
+    "status": "completed",
+    "duration_minutes": 3,
+    "files_changed": [
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "cargo build --release を実行し、警告ゼロ・2分14秒でビルド完了",
+      "target\\release\\filer.exe および target\\release\\search.exe の生成を確認",
+      "agent-work-log.json へ作業履歴を追記"
+    ],
+    "uploaded_images": [],
+    "notes": "コミット 7b03c4a ベースで Release バイナリ生成済み。",
+    "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T21:34:00+09:00",
+    "user_request_summary": "Vキーでレーンを増やすと、画面一番右の全体スクロールバー（ミニマップ）が消えてしまう不具合の修正依頼（スクショ2枚添付）。",
+    "task_summary": "右端ミニマップパネルの幅縮小バグ修正およびスクロール範囲クランプ改善",
+    "ai_interpretation": "つまり、eguiのSidePanel::resizable(false)でdefault_width(60.0)とui.available_width()を併用したことで再描画のたびにパネル幅がマージン分ずつ縮んで消滅していたため、exact_width(60.0)で固定しつつスクロール計算とScrollAreaレイアウトを安定させたいということですね。",
+    "status": "completed",
+    "duration_minutes": 4,
+    "files_changed": [
+      "src/ui/minimap.rs",
+      "src/ui/lane_view/mod.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "src/ui/minimap.rs の SidePanel::right(\"minimap\") を exact_width(60.0) および明示マージン（4px）へ修正し、幅縮小を完全に防止",
+      "ビューポート枠およびクリック/ドラッグ時のスクロールオフセット計算を compute_minimap_scroll_offset へ切り出して最大スクロール範囲へクランプ",
+      "src/ui/lane_view/mod.rs の中央 ScrollArea::vertical() に auto_shrink([false, false]) を追加",
+      "ミニマップスクロール計算の単体テストを追加し、全39テスト通過および filer.exe の Release 再ビルドを確認"
+    ],
+    "uploaded_images": [
+      {
+        "description": "レーン2個表示時のChainFlow-R Filer画面。右端に幅60pxのミニマップ（グレー・青・白枠）が正常表示されている状態。",
+        "context": "正常時の比較参照用スクリーンショット"
+      },
+      {
+        "description": "Vキーでレーンを3個に増やした後の画面。右端のミニマップが数pxの細い白棒に潰れて消えたように見えている状態。",
+        "context": "不具合再現時のスクリーンショット"
+      }
+    ],
+    "notes": "target\\release\\filer.exe も再ビルド済み。コミット・Pushはユーザー確認後に実施可能。",
+    "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-16T22:30:00+09:00",
+    "user_request_summary": "未コミット差分の内容確認と、ミニマップの概算値を実測値に置き換える修正、Releaseビルドとコミットの依頼。",
+    "task_summary": "ミニマップの縮尺・スクロール範囲を中央ScrollAreaの実測値ベースに変更",
+    "ai_interpretation": "つまり、レーン余白の概算値（20px）やミニマップ自身の高さに頼らず、中央スクロール領域の実際の中身の高さと表示高さでミニマップを描画・操作できるようにしたいということですね。",
+    "status": "completed",
+    "duration_minutes": 15,
+    "files_changed": [
+      "src/lane.rs",
+      "src/session.rs",
+      "src/ui/lane_view/mod.rs",
+      "src/ui/minimap.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "Tab に content_height / viewport_height（セッション非保存）を追加し、中央 ScrollArea の content_size / inner_rect から毎フレーム記録",
+      "ミニマップの縮尺・レーン余白・ビューポート枠・クリック時スクロール上限を実測値ベースに変更（未計測時は概算値へフォールバック）",
+      "minimap_scale を追加し単体テストを更新、全40テスト通過を確認",
+      "cargo build --release を実行"
+    ],
+    "uploaded_images": [],
+    "notes": "ミニマップは中央パネルより先に描画されるため直前フレームの実測値を使用。",
+    "artifacts": []
   }
 ]

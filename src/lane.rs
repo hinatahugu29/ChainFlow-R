@@ -353,6 +353,10 @@ pub struct Tab {
     pub name: String,
     pub lanes: Vec<Lane>,
     pub scroll_offset: f32,
+    /// 直前フレームで実測した中央スクロール領域の中身の高さ（ミニマップ用・セッション非保存）
+    pub content_height: f32,
+    /// 直前フレームで実測した中央スクロール領域の表示高さ（ミニマップ用・セッション非保存）
+    pub viewport_height: f32,
     pub last_active_lane_idx: usize,
     pub bucket: Vec<PathBuf>,
 }
@@ -367,6 +371,8 @@ impl Tab {
             name,
             lanes: vec![lane],
             scroll_offset: 0.0,
+            content_height: 0.0,
+            viewport_height: 0.0,
             last_active_lane_idx: 0,
             bucket: Vec::new(),
         }

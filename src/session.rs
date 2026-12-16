@@ -153,6 +153,8 @@ pub fn restore_tabs_from_session(
                 name: ts.name,
                 lanes,
                 scroll_offset: ts.scroll_offset,
+                content_height: 0.0,
+                viewport_height: 0.0,
                 last_active_lane_idx: last_active,
                 bucket: ts.bucket,
             });

@@ -105,6 +105,7 @@ pub fn show_central_lanes(
         let mut next_hovered_col = None;
 
         let scroll_output = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .vertical_scroll_offset(scroll_offset)
             .show(ui, |ui| {
                 let mut bucket_toggle_path: Option<PathBuf> = None;
@@ -587,6 +588,9 @@ pub fn show_central_lanes(
                     t.update_name();
                 }
             }
+            // ミニマップ（中央パネルより先に描画される）が次フレームで使う実測値
+            t.content_height = scroll_output.content_size.y;
+            t.viewport_height = scroll_output.inner_rect.height();
             if (t.scroll_offset - scroll_output.state.offset.y).abs() > 0.5 {
                 t.scroll_offset = scroll_output.state.offset.y;
                 session_dirty = true;
