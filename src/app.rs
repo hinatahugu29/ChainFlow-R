@@ -20,7 +20,8 @@ use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameAction
 use crate::tools::{self, ExternalTool};
 use crate::types::{
     ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
-    FileOpAction, FileTheme, PaletteMode, PendingTransfer, QuickAccessConfig, QuickAccessItem,
+    FileOpAction, FileTheme, PaletteMode, PendingTransfer, PermanentDeletePrompt,
+    QuickAccessConfig, QuickAccessItem,
 };
 use crate::ui;
 use crate::undo::{self, UndoStack};
@@ -62,7 +63,7 @@ pub struct FilerApp {
     pub renaming_path: Option<(PathBuf, String, bool)>,
     pub last_errors: Vec<String>,
     pub pending_transfer: Option<PendingTransfer>,
-    pub confirm_permanent_delete: Option<Vec<PathBuf>>,
+    pub confirm_permanent_delete: Option<PermanentDeletePrompt>,
     pub undo_stack: UndoStack,
     pub active_file_op: Option<ActiveFileOp>,
     pub next_op_id: u64,
@@ -921,12 +922,22 @@ impl FilerApp {
             }
             FileOpAction::DeleteToTrash(paths) => {
                 if !paths.is_empty() {
-                    file_ops::spawn_trash_delete(&self.rt, self.tx.clone(), paths);
+                    if file_ops::contains_network_path(&paths) {
+                        // ネットワークドライブにはゴミ箱がないため、必ず自前確認ダイアログを表示する
+                        self.confirm_permanent_delete = Some(PermanentDeletePrompt {
+                            paths,
+                            is_network: true,
+                        });
+                    } else {
+                        file_ops::spawn_trash_delete(&self.rt, self.tx.clone(), paths);
+                    }
                 }
             }
             FileOpAction::DeletePermanently(paths) => {
                 if !paths.is_empty() {
-                    self.confirm_permanent_delete = Some(paths);
+                    let is_network = file_ops::contains_network_path(&paths);
+                    self.confirm_permanent_delete =
+                        Some(PermanentDeletePrompt { paths, is_network });
                 }
             }
             FileOpAction::MoveTo(paths, dest) => {

@@ -271,6 +271,9 @@ pub fn handle_global_shortcuts(
 
     // ファイル操作ショートカット（重複を解消して一本化）
     if let Some((l_idx, c_idx)) = resolve_target_column(app) {
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
+            select_all_in_column(app, l_idx, c_idx);
+        }
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
             let mut paths = collect_selected_paths(app, l_idx, c_idx);
             paths.sort();
@@ -612,6 +615,40 @@ fn clear_active_selection(app: &mut FilerApp) {
         return;
     };
     app.select_entries(app.active_tab_idx, l_idx, c_idx, Vec::new(), false, false);
+}
+
+/// 対象カラムで現在表示中（フィルタ適用後）の全項目を選択する（右ペインの大量展開は行わない）
+fn select_all_in_column(app: &mut FilerApp, l_idx: usize, c_idx: usize) {
+    let active_tab_idx = app.active_tab_idx;
+    if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+        if let Some(lane) = tab.lanes.get_mut(l_idx) {
+            if let Some(col) = lane.columns.get_mut(c_idx) {
+                let sort_mode = col.sort_mode;
+                let sort_desc = col.sort_desc;
+                let filter_mode = col.filter_mode;
+                let filter_query = col.filter_query.clone();
+
+                let mut all_paths = std::collections::HashSet::new();
+                for sec in &mut col.sections {
+                    let indices = sec
+                        .display_indices(sort_mode, sort_desc, filter_mode, &filter_query)
+                        .to_vec();
+                    for idx in indices {
+                        if let Some(e) = sec.entries.get(idx) {
+                            all_paths.insert(e.path.clone());
+                        }
+                    }
+                }
+
+                while lane.selected_paths.len() <= c_idx {
+                    lane.selected_paths.push(std::collections::HashSet::new());
+                }
+                lane.selected_paths[c_idx] = all_paths;
+                app.active_lane_idx = Some(l_idx);
+                app.active_col_idx = Some(c_idx);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

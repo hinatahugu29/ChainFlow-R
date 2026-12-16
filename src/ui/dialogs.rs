@@ -113,26 +113,41 @@ fn show_conflict_dialog(app: &mut FilerApp, ctx: &egui::Context) {
 }
 
 fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
-    let Some(paths) = app.confirm_permanent_delete.clone() else {
+    let Some(prompt) = app.confirm_permanent_delete.clone() else {
         return;
     };
+    let paths = prompt.paths;
 
     let mut confirm = false;
     let mut cancel = false;
 
-    egui::Window::new("⚠ 完全削除の確認")
+    let title = if prompt.is_network {
+        "⚠ ネットワーク上の項目を完全に削除"
+    } else {
+        "⚠ 完全削除の確認"
+    };
+    let headline = if prompt.is_network {
+        format!(
+            "ネットワーク上の {} 件の項目はゴミ箱に入らず、完全に削除されます。実行しますか？",
+            paths.len()
+        )
+    } else {
+        format!(
+            "{} 件の項目をゴミ箱を経由せず完全に削除しますか？",
+            paths.len()
+        )
+    };
+
+    egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(420.0)
+        .default_width(440.0)
         .show(ctx, |ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "{} 件の項目をゴミ箱を経由せず完全に削除しますか？",
-                    paths.len()
-                ))
-                .strong()
-                .color(egui::Color32::LIGHT_RED),
+                egui::RichText::new(headline)
+                    .strong()
+                    .color(egui::Color32::LIGHT_RED),
             );
             ui.label("この操作は元に戻せません。");
             ui.add_space(6.0);

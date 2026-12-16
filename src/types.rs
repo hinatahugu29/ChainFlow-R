@@ -204,6 +204,12 @@ pub struct PendingTransfer {
 }
 
 #[derive(Clone, Debug)]
+pub struct PermanentDeletePrompt {
+    pub paths: Vec<PathBuf>,
+    pub is_network: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum FileOpAction {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),

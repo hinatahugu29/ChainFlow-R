@@ -419,14 +419,101 @@ pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-/// ゴミ箱を経由しない完全削除（Shift+Delete 等で明示確認後に呼び出す）
+/// パスがネットワークドライブ（UNC パスまたは `DRIVE_REMOTE`）上にあるか判定する
+pub fn is_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    if s.starts_with(r"\\") && !s.starts_with(r"\\?\") {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        const DRIVE_REMOTE: u32 = 4;
+        let bytes = s.as_bytes();
+        let drive_prefix = if s.starts_with(r"\\?\") && bytes.len() >= 6 && bytes[5] == b':' {
+            Some(format!("{}:\\", bytes[4] as char))
+        } else if bytes.len() >= 2 && bytes[1] == b':' {
+            Some(format!("{}:\\", bytes[0] as char))
+        } else {
+            None
+        };
+
+        if let Some(root) = drive_prefix {
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+            return drive_type == DRIVE_REMOTE;
+        }
+    }
+
+    false
+}
+
+pub fn contains_network_path(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| is_network_path(p))
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    if path.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
+fn format_delete_error(kind: &str, path: &Path, err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33) {
+        format!(
+            "{}削除失敗（別アプリで使用中です） ({})",
+            kind,
+            path.display()
+        )
+    } else {
+        format!("{}削除失敗 ({}): {}", kind, path.display(), err)
+    }
+}
+
+/// ゴミ箱を経由しない完全削除（Shift+Delete やネットワーク上の削除確認後に呼び出す）
+/// 読み取り専用属性による拒否時は属性を解除して 1 回リトライする。
 pub fn delete_entry_permanently(path: &Path) -> Result<(), String> {
     if path.is_dir() {
-        std::fs::remove_dir_all(path)
-            .map_err(|e| format!("フォルダ削除失敗 ({}): {}", path.display(), e))
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                clear_readonly_recursive(path);
+                std::fs::remove_dir_all(path)
+                    .map_err(|e2| format_delete_error("フォルダ", path, &e2))
+            }
+            Err(e) => Err(format_delete_error("フォルダ", path, &e)),
+        }
     } else {
-        std::fs::remove_file(path)
-            .map_err(|e| format!("ファイル削除失敗 ({}): {}", path.display(), e))
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                clear_readonly_recursive(path);
+                std::fs::remove_file(path)
+                    .map_err(|e2| format_delete_error("ファイル", path, &e2))
+            }
+            Err(e) => Err(format_delete_error("ファイル", path, &e)),
+        }
     }
 }
 
@@ -953,6 +1040,27 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(seen, 0);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_unc_network_paths() {
+        assert!(is_network_path(Path::new(r"\\fileserver\share\doc.xlsx")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\fileserver\share\doc.xlsx")));
+        assert!(!is_network_path(Path::new(r"C:\Users\Test\doc.xlsx")));
+    }
+
+    #[test]
+    fn delete_entry_permanently_handles_readonly_file() {
+        let root = make_temp_dir("readonly_del");
+        let f = root.join("locked.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let mut perms = std::fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&f, perms).unwrap();
+
+        delete_entry_permanently(&f).expect("readonly file should be deleted");
+        assert!(!f.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
