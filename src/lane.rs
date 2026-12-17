@@ -19,10 +19,19 @@ pub fn matches_filter_query(name: &str, query: &str) -> bool {
     })
 }
 
-/// 大文字・小文字を区別しない自然順比較（例: `file2` < `file10`）
+/// 全角英数記号（U+FF01〜U+FF5E）を半角へ寄せる（`資料１０` と `資料10` を同じ並びにするため）
+fn fold_width(c: char) -> char {
+    match c as u32 {
+        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        0x3000 => ' ',
+        _ => c,
+    }
+}
+
+/// 大文字・小文字・全角／半角を区別しない自然順比較（例: `file2` < `file10`、`資料２` < `資料１０`）
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    let mut ai = a.chars().map(fold_width).peekable();
+    let mut bi = b.chars().map(fold_width).peekable();
 
     loop {
         match (ai.peek(), bi.peek()) {
@@ -218,6 +227,10 @@ impl Section {
                         .unwrap_or("");
                     natural_cmp(a_ext, b_ext).then_with(|| natural_cmp(&a.name, &b.name))
                 }
+                SortMode::Size => a
+                    .size
+                    .cmp(&b.size)
+                    .then_with(|| natural_cmp(&a.name, &b.name)),
                 SortMode::Date => a
                     .modified_ts
                     .cmp(&b.modified_ts)
@@ -442,6 +455,29 @@ impl Tab {
 mod tests {
     use super::*;
     use crate::types::DirEntry;
+
+    #[test]
+    fn size_sort_orders_files_by_size_with_folders_first() {
+        let mut sec = Section::new(PathBuf::from("C:\\test"));
+        let mut big = make_entry("big.bin", false, 1);
+        big.size = 900;
+        let mut small = make_entry("small.bin", false, 1);
+        small.size = 10;
+        sec.set_entries(vec![big, make_entry("dir", true, 1), small]);
+        let idxs = sec
+            .display_indices(SortMode::Size, false, FilterMode::All, "")
+            .to_vec();
+        let names: Vec<&str> = idxs.iter().map(|&i| sec.entries[i].name.as_str()).collect();
+        assert_eq!(names, vec!["dir", "small.bin", "big.bin"]);
+    }
+
+    #[test]
+    fn natural_cmp_handles_full_width_digits() {
+        assert_eq!(natural_cmp("資料２", "資料１０"), Ordering::Less);
+        assert_eq!(natural_cmp("資料2", "資料１０"), Ordering::Less);
+        assert_eq!(natural_cmp("ＡＢＣ", "abc"), Ordering::Equal);
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+    }
 
     fn make_entry(name: &str, is_dir: bool, ts: i64) -> DirEntry {
         DirEntry {

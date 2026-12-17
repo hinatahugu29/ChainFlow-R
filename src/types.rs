@@ -97,6 +97,7 @@ pub enum SortMode {
     Name,
     Extension,
     Date,
+    Size,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

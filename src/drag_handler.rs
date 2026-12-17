@@ -335,6 +335,19 @@ pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Ctrl+V が「押された瞬間」かを判定する（前回の押下状態を `was_down` に保持する）。
+/// egui-winit 0.27 はクリップボードにテキストが無いと Ctrl+V を何のイベントにもしないため、
+/// ファイルだけが入っている時の貼り付けはキー状態を直接見て検知する。
+pub fn poll_ctrl_v(was_down: &mut bool) -> bool {
+    const VK_CONTROL: i32 = 0x11;
+    const VK_V: i32 = 0x56;
+    let is_down = |vk: i32| unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+    let down = is_down(VK_CONTROL) && is_down(VK_V);
+    let pressed = down && !*was_down;
+    *was_down = down;
+    pressed
+}
+
 /// 切り取り→貼り付けが完了した後にクリップボードを空にする（エクスプローラーと同じ挙動）
 pub fn clear_clipboard() {
     if open_clipboard_with_retry() {

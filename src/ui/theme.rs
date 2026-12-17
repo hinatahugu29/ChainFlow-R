@@ -6,14 +6,9 @@ use crate::types::FileTheme;
 /// 日本語フォント（Windows 標準フォント）を設定する。Filer / Search 共通で利用する。
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let font_paths = [
-        "C:\\Windows\\Fonts\\meiryo.ttc",
-        "C:\\Windows\\Fonts\\msgothic.ttc",
-        "C:\\Windows\\Fonts\\msjh.ttc",
-    ];
 
     let mut font_loaded = false;
-    for path in font_paths {
+    for path in japanese_font_candidates() {
         if let Ok(font_data) = std::fs::read(path) {
             fonts.font_data.insert(
                 "japanese_font".to_owned(),
@@ -37,6 +32,20 @@ pub fn setup_fonts(ctx: &egui::Context) {
     if font_loaded {
         ctx.set_fonts(fonts);
     }
+}
+
+/// 日本語フォントの候補（優先順）。Windows フォルダは `C:\Windows` 固定にせず環境変数から求める。
+/// 繁体字中国語フォント（msjh）は漢字の字形が日本語と異なるため、最後の手段としてのみ使う。
+pub fn japanese_font_candidates() -> Vec<PathBuf> {
+    let windir = std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+    ["meiryo.ttc", "YuGothM.ttc", "YuGothR.ttc", "msgothic.ttc", "msjh.ttc"]
+        .iter()
+        .map(|name| fonts_dir.join(name))
+        .collect()
 }
 
 pub fn paint_dir_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32) {

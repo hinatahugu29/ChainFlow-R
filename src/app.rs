@@ -66,6 +66,8 @@ pub struct FilerApp {
     clipboard_seq: u32,
     /// 裏で解決中のネットワーク上のショートカット（解決後にフォルダとして開き直す）
     pending_lnk_open: Option<(usize, usize, usize, PathBuf)>,
+    /// Ctrl+V の前フレームの押下状態（押された瞬間だけ貼り付けるため）
+    pub ctrl_v_was_down: bool,
     /// `(対象パス, 編集文字列, 初回フォーカス要求フラグ)`
     pub renaming_path: Option<(PathBuf, String, bool)>,
     pub last_errors: Vec<String>,
@@ -146,6 +148,7 @@ impl FilerApp {
             clipboard: None,
             clipboard_seq: 0,
             pending_lnk_open: None,
+            ctrl_v_was_down: false,
             renaming_path: None,
             last_errors: Vec::new(),
             pending_transfer: None,

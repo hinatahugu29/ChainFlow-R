@@ -234,6 +234,7 @@ pub fn show_section_header(
                     SortMode::Name => "Name",
                     SortMode::Extension => "Ext",
                     SortMode::Date => "Date",
+                    SortMode::Size => "Size",
                 };
                 ui.label(
                     egui::RichText::new(format!("{} {}", sort_icon, mode_text))

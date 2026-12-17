@@ -196,12 +196,8 @@ impl eframe::App for SearchApp {
 
         // 検索ボックス入力中はコピーや Enter 実行を奪わない
         if !ctx.wants_keyboard_input() {
-            if ctx.input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::C,
-                ))
-            }) {
+            // egui-winit 0.27 では Ctrl+C はキー入力ではなく Copy イベントとして届く
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
                 self.copy_selected();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {

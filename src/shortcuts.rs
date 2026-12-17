@@ -112,12 +112,83 @@ fn first_section_path(app: &FilerApp, l_idx: usize, c_idx: usize) -> Option<Path
 }
 
 /// グローバルショートカットおよびホバーカラム操作を一元的に処理する
+/// egui-winit 0.27 は Ctrl+C / Ctrl+X / Ctrl+V / Shift+Delete をキー入力（`key_pressed`）ではなく
+/// `Copy` / `Cut` / `Paste` イベントへ変換するため、それらを解釈してファイル操作に対応付ける
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardInput {
+    pub copy: bool,
+    pub cut: bool,
+    pub paste: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardShortcut {
+    /// Ctrl+C
+    CopyFiles,
+    /// Ctrl+Shift+C（パス文字列のコピー）
+    CopyPaths,
+    /// Ctrl+X
+    CutFiles,
+    /// Shift+Delete（Windows では「切り取り」イベントとして届く）
+    DeletePermanently,
+    /// Ctrl+V
+    Paste,
+}
+
+pub fn interpret_clipboard_input(input: ClipboardInput) -> Vec<ClipboardShortcut> {
+    let mut out = Vec::new();
+    if input.copy {
+        out.push(if input.shift {
+            ClipboardShortcut::CopyPaths
+        } else {
+            ClipboardShortcut::CopyFiles
+        });
+    }
+    if input.cut {
+        if input.ctrl {
+            out.push(ClipboardShortcut::CutFiles);
+        } else if input.shift {
+            out.push(ClipboardShortcut::DeletePermanently);
+        }
+    }
+    if input.paste {
+        out.push(ClipboardShortcut::Paste);
+    }
+    out
+}
+
+fn read_clipboard_input(ctx: &egui::Context, ctrl_v_pressed: bool) -> ClipboardInput {
+    ctx.input(|i| {
+        let mut input = ClipboardInput {
+            ctrl: i.modifiers.ctrl,
+            shift: i.modifiers.shift,
+            paste: ctrl_v_pressed,
+            ..Default::default()
+        };
+        for e in &i.events {
+            match e {
+                egui::Event::Copy => input.copy = true,
+                egui::Event::Cut => input.cut = true,
+                egui::Event::Paste(_) => input.paste = true,
+                _ => {}
+            }
+        }
+        input
+    })
+}
+
 pub fn handle_global_shortcuts(
     app: &mut FilerApp,
     ctx: &egui::Context,
     actions: &mut FrameActions,
 ) {
     let active_tab_idx = app.active_tab_idx;
+
+    // Ctrl+V の押下状態は毎フレーム追従させる（早期 return より前に行う）
+    let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+    let ctrl_v_pressed = crate::drag_handler::poll_ctrl_v(&mut app.ctrl_v_was_down) && window_focused;
 
     // 外部ファイルドロップ処理
     if !ctx.input(|i| i.raw.dropped_files.is_empty()) {
@@ -277,43 +348,51 @@ pub fn handle_global_shortcuts(
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
             select_all_in_column(app, l_idx, c_idx);
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
-            let mut paths = collect_selected_paths(app, l_idx, c_idx);
-            paths.sort();
-            if paths.is_empty() {
-                if let Some(dir) = first_section_path(app, l_idx, c_idx) {
-                    paths.push(dir);
+        for shortcut in interpret_clipboard_input(read_clipboard_input(ctx, ctrl_v_pressed)) {
+            match shortcut {
+                ClipboardShortcut::CopyPaths => {
+                    let mut paths = collect_selected_paths(app, l_idx, c_idx);
+                    paths.sort();
+                    if paths.is_empty() {
+                        if let Some(dir) = first_section_path(app, l_idx, c_idx) {
+                            paths.push(dir);
+                        }
+                    }
+                    if !paths.is_empty() {
+                        let text = format_paths_for_copy(&paths, PathCopyKind::Full);
+                        ctx.copy_text(text);
+                    }
+                }
+                ClipboardShortcut::CopyFiles => {
+                    let paths = collect_selected_paths(app, l_idx, c_idx);
+                    if !paths.is_empty() {
+                        actions.deferred_file_op = Some(FileOpAction::Copy(paths));
+                    }
+                }
+                ClipboardShortcut::CutFiles => {
+                    let paths = collect_selected_paths(app, l_idx, c_idx);
+                    if !paths.is_empty() {
+                        actions.deferred_file_op = Some(FileOpAction::Cut(paths));
+                    }
+                }
+                ClipboardShortcut::DeletePermanently => {
+                    let paths = collect_selected_paths(app, l_idx, c_idx);
+                    if !paths.is_empty() {
+                        actions.deferred_file_op = Some(FileOpAction::DeletePermanently(paths));
+                    }
+                }
+                ClipboardShortcut::Paste => {
+                    if let Some(dest) = first_section_path(app, l_idx, c_idx) {
+                        actions.deferred_file_op = Some(FileOpAction::Paste(dest));
+                    }
                 }
             }
-            if !paths.is_empty() {
-                let text = format_paths_for_copy(&paths, PathCopyKind::Full);
-                ctx.copy_text(text);
-            }
-        } else if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::C)) {
+        }
+        // Shift なしの Delete は通常のキー入力として届く
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete) && !i.modifiers.shift) {
             let paths = collect_selected_paths(app, l_idx, c_idx);
             if !paths.is_empty() {
-                actions.deferred_file_op = Some(FileOpAction::Copy(paths));
-            }
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::X)) {
-            let paths = collect_selected_paths(app, l_idx, c_idx);
-            if !paths.is_empty() {
-                actions.deferred_file_op = Some(FileOpAction::Cut(paths));
-            }
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
-            if let Some(dest) = first_section_path(app, l_idx, c_idx) {
-                actions.deferred_file_op = Some(FileOpAction::Paste(dest));
-            }
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-            let paths = collect_selected_paths(app, l_idx, c_idx);
-            if !paths.is_empty() {
-                if ctx.input(|i| i.modifiers.shift) {
-                    actions.deferred_file_op = Some(FileOpAction::DeletePermanently(paths));
-                } else {
-                    actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(paths));
-                }
+                actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(paths));
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
@@ -453,6 +532,11 @@ pub fn handle_global_shortcuts(
                         }
                         if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                             col.sort_mode = SortMode::Date;
+                            col.sort_desc = !col.sort_desc;
+                            changed = true;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::X) && !i.modifiers.ctrl) {
+                            col.sort_mode = SortMode::Size;
                             col.sort_desc = !col.sort_desc;
                             changed = true;
                         }
@@ -657,6 +741,35 @@ fn select_all_in_column(app: &mut FilerApp, l_idx: usize, c_idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_events_map_to_file_operations() {
+        let base = ClipboardInput::default();
+        // Ctrl+C / Ctrl+Shift+C
+        assert_eq!(
+            interpret_clipboard_input(ClipboardInput { copy: true, ctrl: true, ..base }),
+            vec![ClipboardShortcut::CopyFiles]
+        );
+        assert_eq!(
+            interpret_clipboard_input(ClipboardInput { copy: true, ctrl: true, shift: true, ..base }),
+            vec![ClipboardShortcut::CopyPaths]
+        );
+        // Ctrl+X は切り取り、Shift+Delete（Windows では Cut イベント）は完全削除
+        assert_eq!(
+            interpret_clipboard_input(ClipboardInput { cut: true, ctrl: true, ..base }),
+            vec![ClipboardShortcut::CutFiles]
+        );
+        assert_eq!(
+            interpret_clipboard_input(ClipboardInput { cut: true, shift: true, ..base }),
+            vec![ClipboardShortcut::DeletePermanently]
+        );
+        // Ctrl+V（Paste イベントまたはキー状態の検知）
+        assert_eq!(
+            interpret_clipboard_input(ClipboardInput { paste: true, ctrl: true, ..base }),
+            vec![ClipboardShortcut::Paste]
+        );
+        assert!(interpret_clipboard_input(base).is_empty());
+    }
     use crate::lane::{Column, Section};
 
     #[test]
