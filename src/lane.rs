@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::types::{DirEntry, FilterMode, SortMode, ViewMode};
+use crate::types::{EntryList, FilterMode, SortMode, ViewMode};
 
 /// カラム内絞り込み用マッチング（大文字小文字無視・NFKC正規化・スペース区切り AND）
 pub fn matches_filter_query(name: &str, query: &str) -> bool {
@@ -73,7 +74,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 pub struct Section {
     pub path: PathBuf,
-    pub entries: Vec<DirEntry>,
+    /// ディレクトリキャッシュと共有する一覧（複製せずに参照カウントで共有する）
+    pub entries: EntryList,
     pub is_loading: bool,
     /// 直近の列挙に失敗した理由（アクセス拒否・ネットワーク切断など）
     pub load_error: Option<String>,
@@ -86,7 +88,7 @@ impl Section {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            entries: Vec::new(),
+            entries: EntryList::default(),
             is_loading: true,
             load_error: None,
             cached_indices: Vec::new(),
@@ -95,8 +97,8 @@ impl Section {
         }
     }
 
-    pub fn set_entries(&mut self, entries: Vec<DirEntry>) {
-        self.entries = entries;
+    pub fn set_entries(&mut self, entries: impl Into<EntryList>) {
+        self.entries = entries.into();
         self.is_loading = false;
         self.load_error = None;
         self.entries_dirty = true;
@@ -110,9 +112,18 @@ impl Section {
 
     /// 後追い非同期で解決された `.lnk` ターゲットを反映する
     pub fn apply_resolved_lnk_targets(&mut self, resolved: &[(PathBuf, PathBuf)]) {
+        let needs_update = resolved.iter().any(|(lnk_path, target_dir)| {
+            self.entries
+                .iter()
+                .any(|e| &e.path == lnk_path && e.resolved_dir_target.as_ref() != Some(target_dir))
+        });
+        if !needs_update {
+            return;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
         let mut changed = false;
         for (lnk_path, target_dir) in resolved {
-            if let Some(entry) = self.entries.iter_mut().find(|e| &e.path == lnk_path) {
+            if let Some(entry) = entries.iter_mut().find(|e| &e.path == lnk_path) {
                 if entry.resolved_dir_target.as_ref() != Some(target_dir) {
                     entry.resolved_dir_target = Some(target_dir.clone());
                     changed = true;
@@ -126,9 +137,8 @@ impl Section {
 
     /// 移動・削除されたパスを即座に一覧から伏せる（SMB等でのゴースト対策）
     pub fn remove_paths(&mut self, removed: &HashSet<PathBuf>) {
-        let before = self.entries.len();
-        self.entries.retain(|e| !removed.contains(&e.path));
-        if self.entries.len() != before {
+        if self.entries.iter().any(|e| removed.contains(&e.path)) {
+            Arc::make_mut(&mut self.entries).retain(|e| !removed.contains(&e.path));
             self.entries_dirty = true;
         }
     }
@@ -137,7 +147,7 @@ impl Section {
         if let Some(p) = new_path {
             self.path = p;
         }
-        self.entries.clear();
+        self.entries = EntryList::default();
         self.cached_indices.clear();
         self.is_loading = true;
         self.entries_dirty = true;
@@ -431,6 +441,7 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::DirEntry;
 
     fn make_entry(name: &str, is_dir: bool, ts: i64) -> DirEntry {
         DirEntry {

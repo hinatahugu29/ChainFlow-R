@@ -7,6 +7,8 @@ pub mod file_ops;
 pub mod lane;
 pub mod pdf_convert;
 pub mod preview;
+pub mod recycle_bin;
+pub mod runtime;
 pub mod search;
 pub mod session;
 pub mod shortcut_lnk;

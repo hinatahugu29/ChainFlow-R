@@ -1,6 +1,7 @@
 use jwalk::WalkDir;
 use rayon::prelude::*;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -8,13 +9,26 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::search::types::{SearchEntry, SearchMessage};
 
-pub fn spawn_snapshot_worker(tab_id: usize, root_path: PathBuf, tx: Sender<SearchMessage>) {
+/// 指定フォルダ以下を走査してスナップショットを作る。`cancel` が立ったら途中で打ち切り、結果は送らない。
+pub fn spawn_snapshot_worker(
+    tab_id: usize,
+    root_path: PathBuf,
+    tx: Sender<SearchMessage>,
+    cancel: Arc<AtomicBool>,
+    ctx: Option<egui::Context>,
+) {
     std::thread::spawn(move || {
+        let repaint = || {
+            if let Some(c) = &ctx {
+                c.request_repaint();
+            }
+        };
         if !root_path.exists() {
             let _ = tx.send(SearchMessage::SearchError {
                 tab_id,
                 error: format!("パスが存在しません: {}", root_path.display()),
             });
+            repaint();
             return;
         }
 
@@ -27,6 +41,9 @@ pub fn spawn_snapshot_worker(tab_id: usize, root_path: PathBuf, tx: Sender<Searc
             .into_iter()
             .filter_map(|e| e.ok())
         {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if entry.file_type().is_file() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let norm_name = name.nfkc().collect::<String>().to_lowercase();
@@ -55,14 +72,19 @@ pub fn spawn_snapshot_worker(tab_id: usize, root_path: PathBuf, tx: Sender<Searc
                 count += 1;
                 if count % batch_size == 0 {
                     let _ = tx.send(SearchMessage::SnapshotProgress { tab_id, count });
+                    repaint();
                 }
             }
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = tx.send(SearchMessage::SnapshotFinished {
             tab_id,
             entries: results,
         });
+        repaint();
     });
 }
 
@@ -159,5 +181,17 @@ mod tests {
         let res_pipe = filter_snapshot(&snap, "notes |");
         assert_eq!(res_pipe.len(), 1);
         assert_eq!(res_pipe[0].name, "notes.txt");
+    }
+
+    #[test]
+    fn cancelled_snapshot_sends_no_result() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(true));
+        spawn_snapshot_worker(0, std::env::temp_dir(), tx, cancel, None);
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            !matches!(got, Ok(SearchMessage::SnapshotFinished { .. })),
+            "cancelled scan must not deliver a snapshot"
+        );
     }
 }

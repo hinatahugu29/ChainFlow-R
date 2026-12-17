@@ -7,34 +7,101 @@ use crate::types::{
     TabSession,
 };
 
+/// 復元結果: (タブ群, アクティブタブ, 次のレーン ID, 最近使ったパス, プレビュー表示)
+pub type RestoredSession = (Vec<Tab>, usize, usize, Vec<PathBuf>, bool);
+
 pub const THEME_FILE: &str = "file_theme.json";
 pub const QUICK_ACCESS_FILE: &str = "quick_access.json";
 pub const SESSION_FILE: &str = "session.json";
 
-pub fn load_or_create_theme(path: &Path) -> FileTheme {
-    match std::fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+const APP_DIR_NAME: &str = "ChainFlow-R";
+
+/// 設定ファイルの保存先を返す（起動時のカレントディレクトリに依存しない）。
+/// 1. exe と同じフォルダに既にファイルがあれば、ポータブル運用としてそれを使う
+/// 2. それ以外は `%APPDATA%\ChainFlow-R\` に保存する。
+///    旧バージョンがカレントディレクトリに作ったファイルがあれば初回だけ移行コピーする。
+pub fn config_path(file_name: &str) -> PathBuf {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let portable = exe_dir.join(file_name);
+        if portable.is_file() {
+            return portable;
+        }
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return PathBuf::from(file_name);
+    };
+    let dir = PathBuf::from(appdata).join(APP_DIR_NAME);
+    let target = dir.join(file_name);
+    if !target.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        let legacy = PathBuf::from(file_name);
+        if legacy.is_file() {
+            let _ = std::fs::copy(&legacy, &target);
+        }
+    }
+    target
+}
+
+/// 設定フォルダ（`%APPDATA%\ChainFlow-R`、ポータブル運用時は exe のフォルダ）
+pub fn config_dir() -> PathBuf {
+    config_path(SESSION_FILE)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+/// 一時ファイルへ書いてから置き換えることで、書き込み中に落ちても元ファイルを壊さない
+pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// JSON を読み込む。ファイルが無ければ `None`。
+/// 壊れていた場合は `*.broken` へ退避してから `None` を返す（既定値での上書き保存で手掛かりを失わないため）。
+pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let content = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str(&content) {
+        Ok(v) => Some(v),
         Err(_) => {
-            let t = FileTheme::default();
-            if let Ok(j) = serde_json::to_string_pretty(&t) {
-                let _ = std::fs::write(path, j);
-            }
-            t
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(".broken");
+            let _ = std::fs::rename(path, PathBuf::from(backup));
+            None
         }
     }
 }
 
-pub fn load_or_create_quick_access(path: &Path) -> QuickAccessConfig {
-    match std::fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => {
-            let q = QuickAccessConfig::default();
-            if let Ok(j) = serde_json::to_string_pretty(&q) {
-                let _ = std::fs::write(path, j);
-            }
-            q
-        }
+pub fn save_json_file<T: serde::Serialize>(path: &Path, value: &T) {
+    if let Ok(j) = serde_json::to_string_pretty(value) {
+        let _ = write_atomic(path, &j);
     }
+}
+
+pub fn load_or_create_theme(path: &Path) -> FileTheme {
+    read_json_file(path).unwrap_or_else(|| {
+        let t = FileTheme::default();
+        save_json_file(path, &t);
+        t
+    })
+}
+
+pub fn load_or_create_quick_access(path: &Path) -> QuickAccessConfig {
+    read_json_file(path).unwrap_or_else(|| {
+        let q = QuickAccessConfig::default();
+        save_json_file(path, &q);
+        q
+    })
 }
 
 pub fn collect_standard_folders() -> Vec<QuickAccessItem> {
@@ -116,7 +183,7 @@ pub fn build_app_session(
 
 pub fn restore_tabs_from_session(
     session: AppSession,
-) -> Option<(Vec<Tab>, usize, usize, Vec<PathBuf>, bool)> {
+) -> Option<RestoredSession> {
     let tab_count = session.tabs.len();
     let recent_paths = session.recent_paths;
     let show_preview = session.show_preview;
@@ -172,12 +239,10 @@ pub fn restore_tabs_from_session(
 pub fn load_tabs_or_default(
     session_path: &Path,
     default_root: PathBuf,
-) -> (Vec<Tab>, usize, usize, Vec<PathBuf>, bool) {
-    if let Ok(content) = std::fs::read_to_string(session_path) {
-        if let Ok(session) = serde_json::from_str::<AppSession>(&content) {
-            if let Some(restored) = restore_tabs_from_session(session) {
-                return restored;
-            }
+) -> RestoredSession {
+    if let Some(session) = read_json_file::<AppSession>(session_path) {
+        if let Some(restored) = restore_tabs_from_session(session) {
+            return restored;
         }
     }
 
@@ -194,9 +259,7 @@ pub fn save_session_file(
     path: &Path,
 ) {
     let session = build_app_session(tabs, active_tab_idx, recent_paths, show_preview);
-    if let Ok(j) = serde_json::to_string_pretty(&session) {
-        let _ = std::fs::write(path, j);
-    }
+    save_json_file(path, &session);
 }
 
 #[cfg(test)]
@@ -224,5 +287,27 @@ mod tests {
         assert_eq!(restored_tabs[0].bucket, vec![PathBuf::from("C:\\Work\\item.txt")]);
         assert_eq!(restored_recent, recent);
         assert!(!restored_preview);
+    }
+
+    #[test]
+    fn write_atomic_and_broken_file_backup() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("session.json");
+
+        write_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        assert!(!dir.join("session.json.tmp").exists());
+
+        // 壊れた JSON は *.broken へ退避され、None が返る
+        std::fs::write(&path, "{ broken").unwrap();
+        let parsed: Option<serde_json::Value> = read_json_file(&path);
+        assert!(parsed.is_none());
+        assert!(!path.exists());
+        assert!(dir.join("session.json.broken").exists());
+
+        // 存在しない場合も None
+        assert!(read_json_file::<serde_json::Value>(&dir.join("none.json")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

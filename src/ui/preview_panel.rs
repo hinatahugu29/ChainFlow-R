@@ -7,7 +7,8 @@ use crate::ui::theme::format_size;
 fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerApp) {
     let mut select_sheet: Option<usize> = None;
 
-    match app.preview_cache.content().clone() {
+    let content_arc = app.preview_cache.content();
+    match &*content_arc {
         PreviewContent::Empty => {
             ui.vertical_centered(|ui| {
                 ui.label("プレビュー対象のファイルが選択されていません。");
@@ -22,12 +23,9 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
         PreviewContent::Directory => {
             ui.label("📁 ディレクトリが選択されています");
         }
-        PreviewContent::Image { uri } => {
-            egui::ScrollArea::both().show(ui, |ui| {
-                ui.add(egui::Image::new(uri).max_width(ui.available_width()));
-            });
-        }
-        PreviewContent::Thumbnail { ext, .. } => {
+        PreviewContent::Thumbnail {
+            ext, original_size, ..
+        } => {
             if let Some(tex) = app.preview_cache.thumbnail_texture(ctx) {
                 let tex_size = tex.size_vec2();
                 let max_w = ui.available_width().max(64.0);
@@ -37,7 +35,10 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                     ui.image((tex.id(), display_size));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.weak(format!(".{} サムネイル表示", ext));
+                        match original_size {
+                            Some((w, h)) => ui.weak(format!(".{}  {} × {} px", ext, w, h)),
+                            None => ui.weak(format!(".{} サムネイル表示", ext)),
+                        };
                         if let Some(path) = &app.preview_path {
                             if ui.small_button("🚀 システムで開く").clicked() {
                                 let _ = open::that(path);
@@ -48,7 +49,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             }
         }
         PreviewContent::Text { content, truncated } => {
-            if truncated {
+            if *truncated {
                 ui.label(
                     egui::RichText::new("※ ファイルが大きいため先頭 512KB のみ表示しています")
                         .small()
@@ -64,6 +65,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             sheets,
             active_sheet,
         } => {
+            let active_sheet = *active_sheet;
             if sheets.len() > 1 {
                 egui::ScrollArea::horizontal()
                     .id_source("preview_sheet_tabs")
@@ -126,6 +128,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             total_entries,
             total_size,
         } => {
+            let (total_entries, total_size) = (*total_entries, *total_size);
             ui.label(
                 egui::RichText::new(format!(
                     "📦 {} 項目 / 展開後合計 {}",
@@ -146,7 +149,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             egui::ScrollArea::vertical()
                 .id_source("preview_zip_entries")
                 .show(ui, |ui| {
-                    for entry in &entries {
+                    for entry in entries.iter() {
                         ui.horizontal(|ui| {
                             let icon = if entry.is_dir { "📁" } else { "📄" };
                             ui.label(egui::RichText::new(format!("{} {}", icon, entry.name)).small());

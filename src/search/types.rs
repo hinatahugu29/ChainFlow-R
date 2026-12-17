@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -32,7 +33,8 @@ pub struct SearchTab {
     pub title: String,
     pub root_path: PathBuf,
     pub query: String,
-    pub snapshot: Vec<Arc<SearchEntry>>,
+    /// キー入力ごとの絞り込みスレッドへ複製せずに渡せるよう Arc で共有する
+    pub snapshot: Arc<Vec<Arc<SearchEntry>>>,
     pub filtered_results: Vec<Arc<SearchEntry>>,
     pub is_scanning: bool,
     pub scanned_count: usize,
@@ -40,6 +42,8 @@ pub struct SearchTab {
     pub selected_indices: HashSet<usize>,
     pub last_selected: Option<usize>,
     pub last_error: Option<String>,
+    /// 実行中のスキャンを止めるためのフラグ（タブを閉じた時・再スキャン時に立てる）
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl SearchTab {
@@ -55,7 +59,7 @@ impl SearchTab {
             title,
             root_path,
             query: "*".to_string(),
-            snapshot: Vec::new(),
+            snapshot: Arc::new(Vec::new()),
             filtered_results: Vec::new(),
             is_scanning: true,
             scanned_count: 0,
@@ -63,6 +67,7 @@ impl SearchTab {
             selected_indices: HashSet::new(),
             last_selected: None,
             last_error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 }

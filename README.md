@@ -1,6 +1,6 @@
 # ChainFlow-R
 
-**Rust + `eframe`/`egui` (`wgpu`) + `tokio`** で構築された、Windows 向けの超高速 **Miller Columns × マルチレーン型ファイラー**（`filer.exe`）および **並列ファイル検索ツール**（`search.exe`）です。
+**Rust + `eframe`/`egui` (`wgpu`)** で構築された、Windows 向けの超高速 **Miller Columns × マルチレーン型ファイラー**（`filer.exe`）および **並列ファイル検索ツール**（`search.exe`）です。
 
 ローカルドライブはもちろん、SMB / ネットワークドライブ上での軽快な操作感と、外部アプリを起動せずに完結する高速プレビュー・業務ユーティリティを重視して設計されています。
 
@@ -43,7 +43,7 @@ UI スレッドを止めない非同期読み込みで、以下の形式をプ�
 - **ネイティブ ZIP 圧縮 ＆ スマート展開**: 外部 EXE 不要の Rust ネイティブ処理。展開時は二重フォルダ化を防ぎつつ（単一ルートフォルダならそのまま展開、散在ファイルなら `<ZIP名>` フォルダ作成）、CP932 日本語ファイル名と Zip Slip 対策に対応。
 
 ### 6. 安全なファイル操作と付属ツール
-- **ファイル操作**: `SHFileOperationW` によるゴミ箱移動、`Shift+Delete` の完全削除確認ダイアログ、同名衝突ダイアログ（上書き／新しければ上書き／スキップ／別名／全適用）、Move/Rename/Copy の Undo スタック（`Ctrl+Z`・最大 50 件）、右下進捗オーバーレイ＆中断・実行中終了ガード。
+- **ファイル操作**: `SHFileOperationW` によるゴミ箱移動、`Shift+Delete` の完全削除確認ダイアログ、同名衝突ダイアログ（上書き／新しければ上書き／スキップ／別名／全適用）、Move/Rename/Copy/ゴミ箱削除の Undo スタック（`Ctrl+Z`・最大 50 件。ゴミ箱削除はゴミ箱から元の場所へ復元）、上書き時は既存項目をゴミ箱へ退避（フォルダ同士はマージ）、大きなファイルのコピー中は % 表示＆途中キャンセル可、右下進捗オーバーレイ＆中断・実行中終了ガード。
 - **並列検索ツール (`search.exe`)**: `Ctrl+P` →「ChainFlow Search を開く」から起動。`jwalk` + `rayon` + NFKC 正規化で、AND（スペース）/ OR（`|`）/ NOT（`-`）検索に対応。
 
 ---
@@ -90,7 +90,7 @@ UI スレッドを止めない非同期読み込みで、以下の形式をプ�
 | `Ctrl + Shift + C` | 選択項目（未選択時は現在フォルダ）のフルパスをコピー |
 | `F2` | インラインリネーム（拡張子を除いた名前部分を自動選択） |
 | `Delete` / `Shift + Delete` | ゴミ箱へ移動 / 完全削除（確認ダイアログあり） |
-| `Ctrl + Z` | 直前の移動・リネーム・コピーを取り消し（Undo） |
+| `Ctrl + Z` | 直前の移動・リネーム・コピー・ゴミ箱削除を取り消し（Undo） |
 | `Alt + Click` | 選択項目をタブ独立 `BUCKET` へ追加／解除 |
 | `Ctrl + S` | セッションを手動保存（通常は変更後 1 秒で自動保存） |
 
@@ -114,7 +114,12 @@ cargo build --release
 
 ---
 
-## 設定ファイル（実行ディレクトリに自動生成・読込）
+## 設定ファイル
+
+保存先は `%APPDATA%\ChainFlow-R\` です（`Ctrl+P` →「⚙ 設定フォルダを開く」で開けます）。
+- `filer.exe` と同じフォルダに同名ファイルを置くと、そちらを優先して使います（ポータブル運用）。
+- 旧バージョンが起動フォルダに作ったファイルは、初回起動時に自動で移行コピーされます。
+- 保存は一時ファイル経由で置き換えるため、書き込み中に落ちても壊れません。読み込めない（壊れた）ファイルは `*.broken` に退避されます。
 
 | ファイル名 | 内容 |
 | :--- | :--- |
@@ -147,13 +152,15 @@ src/
 ├── file_ops.rs           # Win32 FindFirstFileExW 列挙・ゴミ箱・進捗付きコピー/移動
 ├── lane.rs               # Tab / Lane / Column / Section モデル・自然順ソート・絞り込み
 ├── pdf_convert.rs        # MS Office COM（優先）→ LibreOffice ハイブリッド PDF 変換
-├── preview.rs            # 非同期プレビューエンジン（Excel/CSV/ZIP/Word/画像/OSサムネイル）
-├── session.rs            # セッション・テーマ・ドライブ収集
+├── preview.rs            # 非同期プレビューエンジン（Excel/CSV/ZIP/Word/画像の縮小デコード/OSサムネイル）
+├── recycle_bin.rs        # ゴミ箱（$Recycle.Bin）からの復元（Undo 用）
+├── runtime.rs            # ワーカースレッド実行器（ブロッキング処理を UI スレッドから分離）
+├── session.rs            # セッション・テーマ・ドライブ収集・設定ファイルの保存先と安全な書き込み
 ├── shortcut_lnk.rs       # Windows `.lnk` ショートカット解決
 ├── shortcuts.rs          # グローバルショートカット・パス整形・カラムリサイズ
 ├── tools.rs              # Search / ターミナル / 外部ツールランチャー
 ├── types.rs              # 共通データ型・メッセージ定義
-├── undo.rs               # Move / Rename / Copy の Undo スタック
+├── undo.rs               # Move / Rename / Copy / Trash の Undo スタック
 ├── win_chrome.rs         # DWM ダークタイトルバー・埋め込みアイコン読み込み
 ├── search/               # 並列スナップショット検索アプリ
 └── ui/                   # egui 描画モジュール（lane_view / sidebar / preview_panel / palette / dialogs / status_bar / minimap / theme）

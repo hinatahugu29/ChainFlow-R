@@ -16,6 +16,12 @@ pub struct DirEntry {
     pub resolved_dir_target: Option<PathBuf>,
 }
 
+/// 次フレームで適用する選択変更: (タブ, レーン, カラム, 対象パス群, 複数選択フラグ, 末尾フラグ)
+pub type PendingSelection = (usize, usize, usize, Vec<PathBuf>, bool, bool);
+
+/// ディレクトリ一覧。キャッシュと各ペインで複製せずに共有する
+pub type EntryList = std::sync::Arc<Vec<DirEntry>>;
+
 impl DirEntry {
     pub fn is_dir_like(&self) -> bool {
         self.is_dir || self.resolved_dir_target.is_some()
@@ -60,9 +66,8 @@ pub struct QuickAccessConfig {
 
 impl QuickAccessConfig {
     pub fn save(&self) {
-        if let Ok(j) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write("quick_access.json", j);
-        }
+        let path = crate::session::config_path(crate::session::QUICK_ACCESS_FILE);
+        crate::session::save_json_file(&path, self);
     }
 
     pub fn is_favorite(&self, path: &std::path::Path) -> bool {

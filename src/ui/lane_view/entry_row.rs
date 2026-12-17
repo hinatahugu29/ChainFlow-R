@@ -30,7 +30,7 @@ pub struct EntryRowState<'a> {
     pub active_lane_idx: &'a mut Option<usize>,
     pub active_col_idx: &'a mut Option<usize>,
     pub last_selected_idx: &'a mut Option<usize>,
-    pub next_selection: &'a mut Option<(usize, usize, usize, Vec<PathBuf>, bool, bool)>,
+    pub next_selection: &'a mut Option<crate::types::PendingSelection>,
     pub next_path_change: &'a mut Option<(usize, PathBuf)>,
     pub bucket_toggle_path: &'a mut Option<PathBuf>,
     pub actions: &'a mut FrameActions,

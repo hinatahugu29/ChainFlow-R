@@ -54,7 +54,7 @@ pub fn compute_status_summary(app: &FilerApp) -> StatusSummary {
     if let (Some(col), Some(sel)) = (col, selected_set) {
         if !sel.is_empty() {
             for sec in &col.sections {
-                for entry in &sec.entries {
+                for entry in sec.entries.iter() {
                     if !entry.is_dir && sel.contains(&entry.path) {
                         selected_bytes = selected_bytes.saturating_add(entry.size);
                     }

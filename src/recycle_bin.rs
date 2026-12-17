@@ -1,0 +1,208 @@
+//! ゴミ箱（`<ドライブ>\$Recycle.Bin\<SID>\`）からの復元。
+//!
+//! Windows はゴミ箱へ送った項目ごとに次の 2 ファイルを作る:
+//! - `$Ixxxxxx.ext` … 元のパス・サイズ・削除日時を記録したメタデータ
+//! - `$Rxxxxxx.ext` … 実体（ファイルまたはフォルダ）
+//!
+//! `$I` を読んで元のパスが一致するものを探し、`$R` を元の場所へ戻して `$I` を消すことで
+//! エクスプローラーの「元に戻す」と同じ結果になる。
+
+use std::path::{Path, PathBuf};
+
+/// `$I` ファイルの内容
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleInfo {
+    pub original_path: PathBuf,
+    /// 削除日時（FILETIME 値。新しいものほど大きい）
+    pub deleted_at: u64,
+}
+
+/// `$I` ファイルのバイト列を解析する（バージョン 1: Vista〜8.1 / バージョン 2: Windows 10 以降）
+pub fn parse_info_file(bytes: &[u8]) -> Option<RecycleInfo> {
+    let read_u64 = |off: usize| -> Option<u64> {
+        bytes
+            .get(off..off + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
+    };
+    let version = read_u64(0)?;
+    let deleted_at = read_u64(16)?;
+    let (start, max_chars) = match version {
+        1 => (24usize, 260usize),
+        2 => {
+            let len = bytes
+                .get(24..28)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))? as usize;
+            (28usize, len)
+        }
+        _ => return None,
+    };
+    let units: Vec<u16> = bytes
+        .get(start..)?
+        .chunks(2)
+        .filter(|c| c.len() == 2)
+        .take(max_chars)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.is_empty() {
+        return None;
+    }
+    Some(RecycleInfo {
+        original_path: PathBuf::from(String::from_utf16_lossy(&units)),
+        deleted_at,
+    })
+}
+
+/// パスのドライブルート（`C:\`）を返す。UNC などゴミ箱の無い場所は `None`
+fn drive_root(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(PathBuf::from(format!("{}:\\", bytes[0] as char)))
+    } else {
+        None
+    }
+}
+
+fn eq_path_ignore_case(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        s.trim_end_matches('\\').to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// 元のパスに対応する最新の `($I, $R)` ペアをゴミ箱から探す
+fn find_recycled_item(original: &Path) -> Option<(PathBuf, PathBuf)> {
+    let bin = drive_root(original)?.join("$Recycle.Bin");
+    let mut best: Option<(u64, PathBuf, PathBuf)> = None;
+    // 他ユーザーの SID フォルダは読めないので、読めるものだけを探す
+    for sid_dir in std::fs::read_dir(&bin).ok()?.flatten() {
+        let Ok(items) = std::fs::read_dir(sid_dir.path()) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let Some(suffix) = name.strip_prefix("$I") else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(item.path()) else {
+                continue;
+            };
+            let Some(info) = parse_info_file(&bytes) else {
+                continue;
+            };
+            if !eq_path_ignore_case(&info.original_path, original) {
+                continue;
+            }
+            let data_path = sid_dir.path().join(format!("$R{}", suffix));
+            if std::fs::symlink_metadata(&data_path).is_err() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(ts, _, _)| info.deleted_at > *ts) {
+                best = Some((info.deleted_at, item.path(), data_path));
+            }
+        }
+    }
+    best.map(|(_, i, r)| (i, r))
+}
+
+/// ゴミ箱へ送った項目を元の場所へ戻す。元の場所に別の項目がある場合は上書きせず中止する。
+pub fn restore(original: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(original).is_ok() {
+        return Err(format!(
+            "元の場所に同名の項目があるため復元を中止しました: {}",
+            original.display()
+        ));
+    }
+    let (info_path, data_path) = find_recycled_item(original)
+        .ok_or_else(|| format!("ゴミ箱に見つかりません: {}", original.display()))?;
+    if let Some(parent) = original.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("復元先フォルダの作成に失敗 ({}): {}", parent.display(), e))?;
+    }
+    std::fs::rename(&data_path, original)
+        .map_err(|e| format!("ゴミ箱からの復元に失敗 ({}): {}", original.display(), e))?;
+    let _ = std::fs::remove_file(&info_path);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_v2(path: &str, ts: u64) -> Vec<u8> {
+        let units: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut b = Vec::new();
+        b.extend_from_slice(&2u64.to_le_bytes());
+        b.extend_from_slice(&123u64.to_le_bytes());
+        b.extend_from_slice(&ts.to_le_bytes());
+        b.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn parses_version2_info_file() {
+        let info = parse_info_file(&build_v2(r"C:\Work\資料.xlsx", 42)).unwrap();
+        assert_eq!(info.original_path, PathBuf::from(r"C:\Work\資料.xlsx"));
+        assert_eq!(info.deleted_at, 42);
+    }
+
+    #[test]
+    fn parses_version1_info_file() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&7u64.to_le_bytes());
+        let mut name = [0u16; 260];
+        for (i, u) in r"D:\a.txt".encode_utf16().enumerate() {
+            name[i] = u;
+        }
+        for u in name {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        let info = parse_info_file(&b).unwrap();
+        assert_eq!(info.original_path, PathBuf::from(r"D:\a.txt"));
+        assert_eq!(info.deleted_at, 7);
+    }
+
+    #[test]
+    fn rejects_unknown_or_truncated_data() {
+        assert!(parse_info_file(&[0u8; 4]).is_none());
+        assert!(parse_info_file(&build_v2("", 1)).is_none());
+        let mut bad = build_v2(r"C:\x", 1);
+        bad[0] = 9;
+        assert!(parse_info_file(&bad).is_none());
+    }
+
+    #[test]
+    fn drive_root_handles_prefixes() {
+        assert_eq!(drive_root(Path::new(r"c:\a\b")), Some(PathBuf::from(r"c:\")));
+        assert_eq!(drive_root(Path::new(r"\\?\D:\x")), Some(PathBuf::from(r"D:\")));
+        assert_eq!(drive_root(Path::new(r"\\server\share\x")), None);
+    }
+
+    /// 実際にゴミ箱へ送ってから復元できることを確認する
+    #[cfg(windows)]
+    #[test]
+    fn trash_then_restore_roundtrip() {
+        let root = std::env::temp_dir().join(format!("chainflow_r_recycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let f = root.join("restore_me.txt");
+        std::fs::write(&f, "precious").unwrap();
+
+        crate::file_ops::move_to_trash(std::slice::from_ref(&f)).unwrap();
+        assert!(!f.exists());
+
+        restore(&f).expect("restore from recycle bin");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "precious");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

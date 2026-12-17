@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use tokio::runtime::Runtime;
+use crate::runtime::Runtime;
 
 use crate::types::AppMessage;
 

@@ -43,6 +43,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                             ("🗑 ゴミ箱へ移動 (Del)".to_string(), "delete".to_string()),
                             ("📋 コピー (Ctrl+C)".to_string(), "copy".to_string()),
                             ("✂ 切り取り (Ctrl+X)".to_string(), "cut".to_string()),
+                            ("⚙ 設定フォルダを開く".to_string(), "open_config_dir".to_string()),
                         ];
                         for (idx, tool) in app.external_tools.iter().enumerate() {
                             all_commands.push((
@@ -128,6 +129,18 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                         }
                                         close_palette = true;
                                     }
+                                    "open_config_dir" => {
+                                        let dir = crate::session::config_dir();
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        if let Err(e) = open::that(&dir) {
+                                            app.last_errors = vec![format!(
+                                                "設定フォルダを開けませんでした ({}): {}",
+                                                dir.display(),
+                                                e
+                                            )];
+                                        }
+                                        close_palette = true;
+                                    }
                                     "toggle_preview" => {
                                         app.toggle_preview();
                                         close_palette = true;
@@ -204,7 +217,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                             for lane in &tab.lanes {
                                 for col in &lane.columns {
                                     for sec in &col.sections {
-                                        for entry in &sec.entries {
+                                        for entry in sec.entries.iter() {
                                             all_entries.push(entry.clone());
                                         }
                                     }

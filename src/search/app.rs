@@ -1,6 +1,7 @@
 use eframe::egui;
 use rfd::FileDialog;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -25,7 +26,13 @@ impl SearchApp {
 
         let first_id = 0;
         let first_tab = SearchTab::new(first_id, initial_path.clone());
-        spawn_snapshot_worker(first_id, initial_path, tx.clone());
+        spawn_snapshot_worker(
+            first_id,
+            initial_path,
+            tx.clone(),
+            first_tab.cancel.clone(),
+            None,
+        );
 
         Self {
             tabs: vec![first_tab],
@@ -43,19 +50,41 @@ impl SearchApp {
             let tab_id = self.next_tab_id;
             self.next_tab_id += 1;
             let new_tab = SearchTab::new(tab_id, path.clone());
+            let cancel = new_tab.cancel.clone();
             self.tabs.push(new_tab);
             self.active_tab_idx = self.tabs.len() - 1;
-            spawn_snapshot_worker(tab_id, path, self.tx.clone());
+            spawn_snapshot_worker(tab_id, path, self.tx.clone(), cancel, None);
         }
     }
 
     fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() > 1 && idx < self.tabs.len() {
-            self.tabs.remove(idx);
+            // 閉じたタブの走査を止める（巨大なドライブでも裏で走り続けないように）
+            let removed = self.tabs.remove(idx);
+            removed.cancel.store(true, Ordering::Relaxed);
             if self.active_tab_idx >= self.tabs.len() {
                 self.active_tab_idx = self.tabs.len() - 1;
             }
         }
+    }
+
+    /// アクティブタブのフォルダを最新の状態で取り直す（F5 / 🔄）
+    fn rescan_tab(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        tab.cancel.store(true, Ordering::Relaxed);
+        tab.cancel = Arc::new(AtomicBool::new(false));
+        tab.is_scanning = true;
+        tab.scanned_count = 0;
+        tab.last_error = None;
+        spawn_snapshot_worker(
+            tab.id,
+            tab.root_path.clone(),
+            self.tx.clone(),
+            tab.cancel.clone(),
+            Some(ctx.clone()),
+        );
     }
 
     fn handle_messages(&mut self, ctx: &egui::Context) {
@@ -70,7 +99,7 @@ impl SearchApp {
                 }
                 SearchMessage::SnapshotFinished { tab_id, entries } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.snapshot = entries.into_iter().map(Arc::new).collect();
+                        tab.snapshot = Arc::new(entries.into_iter().map(Arc::new).collect());
                         tab.is_scanning = false;
                         filter_req = Some((tab_id, tab.query.clone(), tab.snapshot.clone()));
                     }
@@ -103,7 +132,7 @@ impl SearchApp {
         &self,
         tab_id: usize,
         query: String,
-        snapshot: Vec<Arc<SearchEntry>>,
+        snapshot: Arc<Vec<Arc<SearchEntry>>>,
         ctx: egui::Context,
     ) {
         let tx = self.filter_tx.clone();
@@ -161,6 +190,9 @@ impl eframe::App for SearchApp {
         }) {
             self.close_tab(self.active_tab_idx);
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            self.rescan_tab(self.active_tab_idx, ctx);
+        }
 
         // 検索ボックス入力中はコピーや Enter 実行を奪わない
         if !ctx.wants_keyboard_input() {
@@ -204,6 +236,7 @@ impl eframe::App for SearchApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut filter_req = None;
             let mut drag_req = None;
+            let mut rescan_req = false;
 
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                 let tab_id = tab.id;
@@ -224,6 +257,13 @@ impl eframe::App for SearchApp {
                         ui.weak(format!("Scanning {} files...", tab.scanned_count));
                     } else {
                         ui.weak(format!("{} items cached", tab.snapshot.len()));
+                        if ui
+                            .small_button("🔄")
+                            .on_hover_text("フォルダを再スキャン (F5)")
+                            .clicked()
+                        {
+                            rescan_req = true;
+                        }
                     }
                     ui.separator();
                     ui.label(format!("Found: {}", tab.filtered_results.len()));
@@ -361,10 +401,14 @@ impl eframe::App for SearchApp {
             if let Some(paths) = drag_req {
                 drag_handler::start_drag_out(paths, false);
             }
+            if rescan_req {
+                self.rescan_tab(self.active_tab_idx, ctx);
+            }
         });
 
+        // スキャン中は進捗表示のため定期的に再描画する（毎フレームの空回しで CPU を食わないよう間隔を空ける）
         if self.tabs.iter().any(|t| t.is_scanning) {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 }

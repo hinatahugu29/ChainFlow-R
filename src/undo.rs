@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use tokio::runtime::Runtime;
+use crate::runtime::Runtime;
 
 use crate::file_ops;
 use crate::types::AppMessage;
@@ -16,6 +16,8 @@ pub enum UndoRecord {
     Rename { from: PathBuf, to: PathBuf },
     /// コピーによって新たに作成されたパス群（元は触らず複製をゴミ箱へ）
     Copy { created: Vec<PathBuf> },
+    /// ゴミ箱へ送ったパス群（元の場所へ復元する）
+    Trash { paths: Vec<PathBuf> },
 }
 
 #[derive(Default, Debug)]
@@ -94,6 +96,16 @@ pub fn execute_undo_record(record: &UndoRecord) -> (Vec<PathBuf>, Vec<String>) {
                 errors.push(format!("リネームの取り消し失敗: {}", e));
             }
         }
+        UndoRecord::Trash { paths } => {
+            for p in paths {
+                if let Some(parent) = p.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+                if let Err(e) = crate::recycle_bin::restore(p) {
+                    errors.push(e);
+                }
+            }
+        }
         UndoRecord::Copy { created } => {
             let mut to_trash = Vec::new();
             for p in created {
@@ -124,6 +136,7 @@ pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
             ),
             UndoRecord::Rename { from, to } => (vec![to.clone()], vec![from.clone()]),
             UndoRecord::Copy { created } => (created.clone(), Vec::new()),
+            UndoRecord::Trash { paths } => (Vec::new(), paths.clone()),
         };
         let (affected_dirs, errors) = execute_undo_record(&record);
         let _ = tx.send(AppMessage::FileOperationFinished {

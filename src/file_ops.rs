@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
-use tokio::runtime::Runtime;
+use std::time::{Duration, UNIX_EPOCH};
+use crate::runtime::Runtime;
 
 use crate::shortcut_lnk;
 use crate::types::{
@@ -657,6 +657,116 @@ fn count_files_in_dir(dir: &Path) -> usize {
     count
 }
 
+/// コピー進捗イベント
+pub enum CopyEvent<'a> {
+    /// 1 ファイルのコピーが完了した
+    FileDone(&'a Path),
+    /// 大きなファイルのコピー途中経過（バイト単位）
+    Bytes { path: &'a Path, done: u64, total: u64 },
+}
+
+const CANCELLED_MSG: &str = "操作をキャンセルしました。";
+
+/// 1 ファイルをコピーする。Windows では `CopyFileExW` を使い、
+/// バイト単位の進捗通知と「ファイルの途中でのキャンセル」に対応する（途中で止めた場合の出力は OS が削除する）。
+#[cfg(windows)]
+fn copy_single_file<F>(
+    src: &Path,
+    dst: &Path,
+    cancel_flag: &AtomicBool,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON};
+
+    const PROGRESS_CONTINUE: u32 = 0;
+    const PROGRESS_CANCEL: u32 = 1;
+    const ERROR_REQUEST_ABORTED: i32 = 1235;
+
+    struct Ctx<'a> {
+        cancel: &'a AtomicBool,
+        path: &'a Path,
+        on_bytes: &'a mut dyn FnMut(&Path, u64, u64),
+    }
+
+    unsafe extern "system" fn progress(
+        total: i64,
+        done: i64,
+        _stream_size: i64,
+        _stream_done: i64,
+        _stream_no: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _h_src: HANDLE,
+        _h_dst: HANDLE,
+        data: *const core::ffi::c_void,
+    ) -> u32 {
+        // SAFETY: data は copy_single_file のスタック上の Ctx を指し、CopyFileExW の呼び出し中のみ有効
+        let ctx = &mut *(data as *mut Ctx);
+        if ctx.cancel.load(AtomicOrdering::Relaxed) {
+            return PROGRESS_CANCEL;
+        }
+        (ctx.on_bytes)(ctx.path, done.max(0) as u64, total.max(0) as u64);
+        PROGRESS_CONTINUE
+    }
+
+    let to_wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let src_w = to_wide(src);
+    let dst_w = to_wide(dst);
+
+    let mut on_bytes = |p: &Path, done: u64, total: u64| {
+        on_event(CopyEvent::Bytes { path: p, done, total })
+    };
+    let mut ctx = Ctx {
+        cancel: cancel_flag,
+        path: src,
+        on_bytes: &mut on_bytes,
+    };
+    let result = unsafe {
+        CopyFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            Some(progress),
+            Some(&mut ctx as *mut Ctx as *const core::ffi::c_void),
+            None,
+            0,
+        )
+    };
+    match result {
+        Ok(()) => {
+            on_event(CopyEvent::FileDone(src));
+            Ok(())
+        }
+        Err(e) if (e.code().0 & 0xFFFF) == ERROR_REQUEST_ABORTED => Err(CANCELLED_MSG.to_string()),
+        Err(e) => Err(format!(
+            "コピー失敗 ({}): {}",
+            src.display(),
+            e.message().to_string().trim()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_single_file<F>(
+    src: &Path,
+    dst: &Path,
+    _cancel_flag: &AtomicBool,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
+    std::fs::copy(src, dst).map_err(|e| format!("コピー失敗 ({}): {}", src.display(), e))?;
+    on_event(CopyEvent::FileDone(src));
+    Ok(())
+}
+
 fn copy_dir_recursive_with_progress<F>(
     src: &Path,
     dst: &Path,
@@ -664,7 +774,7 @@ fn copy_dir_recursive_with_progress<F>(
     on_item: &mut F,
 ) -> Result<(), String>
 where
-    F: FnMut(&Path),
+    F: FnMut(CopyEvent),
 {
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err("操作をキャンセルしました。".to_string());
@@ -691,9 +801,7 @@ where
             // 「Application Data」のような自己参照リンクでの無限再帰を防ぐ（robocopy /XJ 相当）。
             continue;
         } else {
-            std::fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("コピー失敗 ({}): {}", src_path.display(), e))?;
-            on_item(&src_path);
+            copy_single_file(&src_path, &dst_path, cancel_flag, on_item)?;
         }
     }
     Ok(())
@@ -706,7 +814,7 @@ pub fn copy_to_exact_path_with_progress<F>(
     on_item: &mut F,
 ) -> Result<(), String>
 where
-    F: FnMut(&Path),
+    F: FnMut(CopyEvent),
 {
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err("操作をキャンセルしました。".to_string());
@@ -733,12 +841,12 @@ where
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("出力先フォルダ作成失敗 ({}): {}", parent.display(), e))?;
         }
-        std::fs::copy(src, target)
-            .map_err(|e| format!("コピー失敗 ({}): {}", src.display(), e))?;
-        on_item(src);
-        Ok(())
+        copy_single_file(src, target, cancel_flag, on_item)
     }
 }
+
+/// これ以上のサイズのファイルはコピー中にパーセント表示する
+const LARGE_FILE_PROGRESS_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn spawn_planned_transfer(
     rt: &Runtime,
@@ -748,7 +856,7 @@ pub fn spawn_planned_transfer(
     pairs: Vec<(PathBuf, PathBuf)>,
     action: ClipboardAction,
 ) {
-    // ファイル I/O は長時間ブロックするため tokio のワーカーではなくブロッキング用スレッドで実行する
+    // ファイル I/O は長時間ブロックするため UI スレッドではなくワーカースレッドで実行する
     rt.spawn_blocking(move || {
         let total = count_work_items(&pairs, action);
         let mut completed = 0usize;
@@ -782,18 +890,34 @@ pub fn spawn_planned_transfer(
             let res = match action {
                 ClipboardAction::Copy => {
                     let tx_prog = tx.clone();
-                    let mut on_item = |p: &Path| {
-                        completed += 1;
-                        let name = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string();
+                    let mut last_bytes_sent = std::time::Instant::now();
+                    let mut on_item = |ev: CopyEvent| {
+                        let (p, item) = match ev {
+                            CopyEvent::FileDone(p) => {
+                                completed += 1;
+                                (p, None)
+                            }
+                            CopyEvent::Bytes { path, done, total } => {
+                                // 大きなファイルだけ、間引いてパーセント表示する
+                                if total < LARGE_FILE_PROGRESS_BYTES
+                                    || last_bytes_sent.elapsed() < Duration::from_millis(150)
+                                {
+                                    return;
+                                }
+                                last_bytes_sent = std::time::Instant::now();
+                                (path, Some(done.saturating_mul(100) / total.max(1)))
+                            }
+                        };
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        let current_item = match item {
+                            Some(pct) => format!("{} ({}%)", name, pct),
+                            None => name.to_string(),
+                        };
                         let _ = tx_prog.send(AppMessage::FileOperationProgress {
                             op_id,
                             completed,
                             total,
-                            current_item: name,
+                            current_item,
                         });
                     };
                     copy_to_exact_path_with_progress(&src, &target, &cancel_flag, &mut on_item)
@@ -904,9 +1028,16 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
 
-        let (errors, removed_paths) = match move_to_trash(&paths) {
-            Ok(()) => (Vec::new(), paths),
-            Err(e) => (vec![e], Vec::new()),
+        // ネットワーク上はゴミ箱が無く完全削除になるため Undo の対象外
+        let undoable = !contains_network_path(&paths);
+        let (errors, removed_paths, undo_record) = match move_to_trash(&paths) {
+            Ok(()) => {
+                let undo = undoable.then(|| UndoRecord::Trash {
+                    paths: paths.clone(),
+                });
+                (Vec::new(), paths, undo)
+            }
+            Err(e) => (vec![e], Vec::new(), None),
         };
 
         let _ = tx.send(AppMessage::FileOperationFinished {
@@ -915,7 +1046,7 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
             removed_paths,
             restored_paths: Vec::new(),
             errors,
-            undo_record: None,
+            undo_record,
         });
     });
 }
@@ -1241,6 +1372,38 @@ mod tests {
         let root = make_temp_dir("readerr");
         assert!(read_directory_entries(&root).unwrap().is_empty());
         assert!(read_directory_entries(&root.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_copy_reports_bytes_and_can_cancel_mid_file() {
+        let root = make_temp_dir("bigcopy");
+        let src = root.join("big.bin");
+        std::fs::write(&src, vec![7u8; 32 * 1024 * 1024]).unwrap();
+
+        // 途中経過が通知され、完了イベントも来る
+        let cancel = AtomicBool::new(false);
+        let mut saw_bytes = false;
+        let mut saw_done = false;
+        copy_to_exact_path_with_progress(&src, &root.join("ok.bin"), &cancel, &mut |ev| match ev {
+            CopyEvent::Bytes { .. } => saw_bytes = true,
+            CopyEvent::FileDone(_) => saw_done = true,
+        })
+        .unwrap();
+        assert!(saw_bytes && saw_done);
+
+        // 最初の進捗通知でキャンセルすると、ファイルの途中で止まり出力も残らない
+        let cancel = AtomicBool::new(false);
+        let dst = root.join("cancelled.bin");
+        let res = copy_to_exact_path_with_progress(&src, &dst, &cancel, &mut |ev| {
+            if let CopyEvent::Bytes { .. } = ev {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        });
+        assert_eq!(res, Err(CANCELLED_MSG.to_string()));
+        assert!(!dst.exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

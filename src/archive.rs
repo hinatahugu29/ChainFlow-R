@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use tokio::runtime::Runtime;
+use crate::runtime::Runtime;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -99,7 +99,11 @@ pub fn sanitize_zip_rel_path(name: &str) -> Option<PathBuf> {
         if part == ".." || part.contains(':') {
             return None;
         }
-        rel.push(part);
+        let safe = sanitize_windows_component(part);
+        if safe.is_empty() {
+            continue;
+        }
+        rel.push(safe);
     }
     if rel.as_os_str().is_empty() {
         None
@@ -108,9 +112,41 @@ pub fn sanitize_zip_rel_path(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Windows で作成できない名前を安全な名前へ置き換える
+/// （`CON` / `NUL` / `COM1` 等の予約名、禁止文字、末尾のドット・空白）
+fn sanitize_windows_component(part: &str) -> String {
+    let replaced: String = part
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | '"' | '|' | '?' | '*' => '_',
+            c if (c as u32) < 0x20 => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = replaced.trim_end_matches(['.', ' ']).to_string();
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if is_reserved {
+        format!("_{}", trimmed)
+    } else {
+        trimmed
+    }
+}
+
 fn collect_zip_items(src: &Path, base_prefix: &Path, out: &mut Vec<(PathBuf, String, bool)>) {
     let rel = src.strip_prefix(base_prefix).unwrap_or(src);
     let zip_name = rel.to_string_lossy().replace('\\', "/");
+
+    // ジャンクション／ディレクトリリンクは辿らない（自己参照リンクでの無限再帰を防ぐ）
+    let is_link = std::fs::symlink_metadata(src)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link && src.is_dir() {
+        return;
+    }
 
     if src.is_dir() {
         if !zip_name.is_empty() {
@@ -128,6 +164,23 @@ fn collect_zip_items(src: &Path, base_prefix: &Path, out: &mut Vec<(PathBuf, Str
 
 /// 選択されたファイル／フォルダ群を 1 つの ZIP ファイルへ圧縮する
 pub fn compress_paths_to_zip<F>(
+    paths: &[PathBuf],
+    dest_zip: &Path,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let result = compress_paths_to_zip_inner(paths, dest_zip, cancel_flag, on_progress);
+    if result.is_err() {
+        // 中断・エラー時に壊れた ZIP を残さない
+        let _ = std::fs::remove_file(dest_zip);
+    }
+    result
+}
+
+fn compress_paths_to_zip_inner<F>(
     paths: &[PathBuf],
     dest_zip: &Path,
     cancel_flag: &AtomicBool,
@@ -485,5 +538,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_replaces_windows_reserved_names() {
+        assert_eq!(sanitize_zip_rel_path("dir/CON.txt"), Some(PathBuf::from("dir").join("_CON.txt")));
+        assert_eq!(sanitize_zip_rel_path("nul"), Some(PathBuf::from("_nul")));
+        assert_eq!(sanitize_zip_rel_path("a?b*.txt"), Some(PathBuf::from("a_b_.txt")));
+        assert_eq!(sanitize_zip_rel_path("trail. "), Some(PathBuf::from("trail")));
+        assert_eq!(sanitize_zip_rel_path("COM10.txt"), Some(PathBuf::from("COM10.txt")));
+        assert_eq!(sanitize_zip_rel_path("../evil"), None);
     }
 }

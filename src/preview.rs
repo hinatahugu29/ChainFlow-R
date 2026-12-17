@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::runtime::Runtime;
+use crate::runtime::Runtime;
 use zip::ZipArchive;
 
 use crate::archive::decode_zip_entry_name;
@@ -39,14 +39,13 @@ pub enum PreviewContent {
     Empty,
     Loading,
     Directory,
-    Image {
-        uri: String,
-    },
     Thumbnail {
         width: usize,
         height: usize,
         rgba: Vec<u8>,
         ext: String,
+        /// 画像ファイルを縮小表示している場合の元サイズ（Shell サムネイルの場合は None）
+        original_size: Option<(u32, u32)>,
     },
     Text {
         content: String,
@@ -74,7 +73,8 @@ struct PreviewResult {
 
 pub struct PreviewCache {
     current_path: Option<PathBuf>,
-    content: PreviewContent,
+    /// 毎フレームの描画で大きな RGBA や表データを複製しないよう Arc で共有する
+    content: Arc<PreviewContent>,
     generation: u64,
     tx: Sender<PreviewResult>,
     rx: Receiver<PreviewResult>,
@@ -88,7 +88,7 @@ impl Default for PreviewCache {
         let (tx, rx) = channel();
         Self {
             current_path: None,
-            content: PreviewContent::Empty,
+            content: Arc::new(PreviewContent::Empty),
             generation: 0,
             tx,
             rx,
@@ -99,15 +99,15 @@ impl Default for PreviewCache {
 }
 
 impl PreviewCache {
-    pub fn content(&self) -> &PreviewContent {
-        &self.content
+    pub fn content(&self) -> Arc<PreviewContent> {
+        self.content.clone()
     }
 
     pub fn set_active_sheet(&mut self, idx: usize) {
         if let PreviewContent::Table {
             sheets,
             active_sheet,
-        } = &mut self.content
+        } = Arc::make_mut(&mut self.content)
         {
             if idx < sheets.len() {
                 *active_sheet = idx;
@@ -122,7 +122,7 @@ impl PreviewCache {
             height,
             rgba,
             ..
-        } = &self.content
+        } = &*self.content
         {
             let needs_upload = self
                 .thumb_texture
@@ -147,7 +147,7 @@ impl PreviewCache {
         self.generation = self.generation.wrapping_add(1);
         self.latest_generation.store(self.generation, Ordering::Relaxed);
         self.current_path = None;
-        self.content = PreviewContent::Empty;
+        self.content = Arc::new(PreviewContent::Empty);
         self.thumb_texture = None;
     }
 
@@ -155,7 +155,7 @@ impl PreviewCache {
     pub fn poll(&mut self) {
         while let Ok(res) = self.rx.try_recv() {
             if res.generation == self.generation {
-                self.content = res.content;
+                self.content = Arc::new(res.content);
                 self.thumb_texture = None;
             }
         }
@@ -182,11 +182,11 @@ impl PreviewCache {
 
         match path {
             None => {
-                self.content = PreviewContent::Empty;
+                self.content = Arc::new(PreviewContent::Empty);
             }
             Some(p) => {
                 let path_buf = p.to_path_buf();
-                self.content = PreviewContent::Loading;
+                self.content = Arc::new(PreviewContent::Loading);
                 let tx = self.tx.clone();
                 let ctx_clone = ctx.clone();
                 let latest = self.latest_generation.clone();
@@ -264,8 +264,10 @@ pub fn load_preview_content(path: &Path) -> PreviewContent {
         .to_lowercase();
 
     if is_image_ext(&ext) {
-        let uri = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
-        return PreviewContent::Image { uri };
+        if let Some(content) = load_image_preview(path, &ext) {
+            return content;
+        }
+        // デコードできない画像（破損・特殊形式）は下の Shell サムネイルへフォールバックする
     }
 
     if ext == "zip" {
@@ -297,6 +299,7 @@ pub fn load_preview_content(path: &Path) -> PreviewContent {
             height,
             rgba,
             ext,
+            original_size: None,
         };
     }
 
@@ -587,6 +590,34 @@ pub fn read_docx_preview(path: &Path) -> PreviewContent {
     }
 }
 
+/// 画像プレビューの最大辺（これより大きい画像は縮小してからテクスチャ化する）
+const MAX_IMAGE_PREVIEW_DIM: u32 = 2048;
+
+/// 画像をバックグラウンドスレッドでデコードし、表示用に縮小した RGBA を返す。
+/// UI スレッドでのフル解像度デコード（巨大写真でのフリーズ・メモリ肥大）を避けるため。
+fn load_image_preview(path: &Path, ext: &str) -> Option<PreviewContent> {
+    let img = image::io::Reader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    let img = if orig_w > MAX_IMAGE_PREVIEW_DIM || orig_h > MAX_IMAGE_PREVIEW_DIM {
+        img.thumbnail(MAX_IMAGE_PREVIEW_DIM, MAX_IMAGE_PREVIEW_DIM)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Some(PreviewContent::Thumbnail {
+        width: rgba.width() as usize,
+        height: rgba.height() as usize,
+        rgba: rgba.into_raw(),
+        ext: ext.to_string(),
+        original_size: Some((orig_w, orig_h)),
+    })
+}
+
 /// Windows Shell (`IShellItemImageFactory`) で PDF / 動画 / Office 等のサムネイルを RGBA 取得する
 #[cfg(windows)]
 fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, usize, Vec<u8>)> {
@@ -718,6 +749,31 @@ mod tests {
     #[test]
     fn preview_cache_starts_empty() {
         let cache = PreviewCache::default();
-        assert_eq!(cache.content(), &PreviewContent::Empty);
+        assert_eq!(*cache.content(), PreviewContent::Empty);
+    }
+
+    #[test]
+    fn large_images_are_downscaled_in_background_loader() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wide.png");
+        image::RgbaImage::new(4000, 100).save(&path).unwrap();
+
+        match load_preview_content(&path) {
+            PreviewContent::Thumbnail {
+                width,
+                height,
+                rgba,
+                original_size,
+                ..
+            } => {
+                assert!(width <= MAX_IMAGE_PREVIEW_DIM as usize);
+                assert_eq!(rgba.len(), width * height * 4);
+                assert_eq!(original_size, Some((4000, 100)));
+            }
+            other => panic!("unexpected preview: {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

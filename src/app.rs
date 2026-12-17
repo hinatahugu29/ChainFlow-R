@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
+use crate::runtime::Runtime;
 
 use crate::archive;
 use crate::dir_cache::DirCache;
@@ -84,7 +84,7 @@ pub struct FilerApp {
 
     // 遅延処理用アクション（UIクロージャ内からの変更用）
     pub next_path_change: Option<(usize, PathBuf)>,
-    pub next_selection: Option<(usize, usize, usize, Vec<PathBuf>, bool, bool)>,
+    pub next_selection: Option<crate::types::PendingSelection>,
     pub focus_address_bar_lane_idx: Option<usize>,
     pub focus_col_filter: Option<(usize, usize)>,
 
@@ -96,18 +96,17 @@ pub struct FilerApp {
 impl FilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Runtime) -> Self {
         ui::theme::setup_fonts(&cc.egui_ctx);
-        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let (tx, rx) = channel();
         let default_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
-        let theme = session::load_or_create_theme(Path::new(session::THEME_FILE));
+        let theme = session::load_or_create_theme(&session::config_path(session::THEME_FILE));
         let quick_access =
-            session::load_or_create_quick_access(Path::new(session::QUICK_ACCESS_FILE));
+            session::load_or_create_quick_access(&session::config_path(session::QUICK_ACCESS_FILE));
         let standard_folders = session::collect_standard_folders();
         let drives = session::collect_drives();
-        let external_tools = tools::load_external_tools(Path::new(tools::TOOLS_FILE));
+        let external_tools = tools::load_external_tools(&session::config_path(tools::TOOLS_FILE));
         let (tabs, active_tab_idx, next_lane_id, recent_paths, show_preview) =
-            session::load_tabs_or_default(Path::new(session::SESSION_FILE), default_root);
+            session::load_tabs_or_default(&session::config_path(session::SESSION_FILE), default_root);
 
         let mut app = Self {
             tabs,
@@ -181,7 +180,7 @@ impl FilerApp {
             self.active_tab_idx,
             &self.recent_paths,
             self.show_preview,
-            Path::new(session::SESSION_FILE),
+            &session::config_path(session::SESSION_FILE),
         );
         self.session_dirty = false;
         self.last_session_dirty_at = None;
@@ -211,8 +210,12 @@ impl FilerApp {
     pub fn load_directory_for_section(&mut self, lane_id: usize, path: PathBuf) {
         // キャッシュがあれば即座に反映し、裏で最新一覧を再検証する (Stale-While-Revalidate)
         if let Some(mut cached) = self.dir_cache.get(&path) {
-            if !self.hidden_deleted_paths.is_empty() {
-                cached.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
+            if cached
+                .iter()
+                .any(|e| self.hidden_deleted_paths.contains(&e.path))
+            {
+                std::sync::Arc::make_mut(&mut cached)
+                    .retain(|e| !self.hidden_deleted_paths.contains(&e.path));
             }
             for tab in &mut self.tabs {
                 if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
@@ -688,6 +691,7 @@ impl FilerApp {
                         }
                         entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
                     }
+                    let entries: crate::types::EntryList = std::sync::Arc::new(entries);
                     self.dir_cache.insert(path.clone(), entries.clone());
                     for tab in &mut self.tabs {
                         if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
