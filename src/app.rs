@@ -644,7 +644,7 @@ impl FilerApp {
             return;
         }
         if path.is_file() {
-            let _ = open::that(&path);
+            let _ = file_ops::open_path(&path);
             return;
         }
         let t_idx = self.active_tab_idx;
@@ -1069,7 +1069,9 @@ impl FilerApp {
                 file_ops::spawn_create(&self.rt, self.tx.clone(), is_dir, target);
             }
             FileOpAction::Open(path) => {
-                let _ = open::that(path);
+                if let Err(e) = file_ops::open_path(&path) {
+                    self.last_errors = vec![e];
+                }
             }
             FileOpAction::Reveal(path) => {
                 file_ops::reveal_path(&path);

@@ -41,7 +41,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                         };
                         if let Some(path) = &app.preview_path {
                             if ui.small_button("🚀 システムで開く").clicked() {
-                                let _ = open::that(path);
+                                let _ = crate::file_ops::open_path(path);
                             }
                         }
                     });
@@ -178,7 +178,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             ui.label(format!(".{} ファイルはプレビュー非対応です。", ext));
             if let Some(path) = &app.preview_path {
                 if ui.button("🚀 システムで開く").clicked() {
-                    let _ = open::that(path);
+                    let _ = crate::file_ops::open_path(path);
                 }
             }
         }

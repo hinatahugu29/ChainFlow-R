@@ -162,7 +162,7 @@ impl SearchApp {
         if let Some(tab) = self.tabs.get(self.active_tab_idx) {
             for &idx in &tab.selected_indices {
                 if let Some(entry) = tab.filtered_results.get(idx) {
-                    let _ = open::that(&entry.path);
+                    let _ = crate::file_ops::open_path(&entry.path);
                 }
             }
         }
@@ -345,7 +345,7 @@ impl eframe::App for SearchApp {
                                 }
 
                                 if response.double_clicked() {
-                                    let _ = open::that(&entry.path);
+                                    let _ = crate::file_ops::open_path(&entry.path);
                                 }
 
                                 if response.drag_started() {
@@ -364,7 +364,7 @@ impl eframe::App for SearchApp {
 
                                 response.context_menu(|ui| {
                                     if ui.button("Open (Enter)").clicked() {
-                                        let _ = open::that(&entry.path);
+                                        let _ = crate::file_ops::open_path(&entry.path);
                                         ui.close_menu();
                                     }
                                     if ui.button("Reveal in Explorer").clicked() {

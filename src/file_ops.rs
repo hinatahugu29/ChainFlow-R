@@ -1099,6 +1099,56 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
     });
 }
 
+/// ファイルまたはフォルダを既定アプリで開く。
+/// Windows ではエクスプローラーと同様に親フォルダを作業ディレクトリ（`lpDirectory`）へ設定して
+/// `ShellExecuteW` を呼び出す（相対パス参照する `.ahk` / `.bat` / `.exe` 等の誤動作を防止）。
+pub fn open_path(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let file_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let work_dir = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent()
+        };
+        let dir_wide: Option<Vec<u16>> = work_dir.map(|d| {
+            d.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let dir_ptr = dir_wide
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+
+        let ret = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR::null(),
+                PCWSTR(file_wide.as_ptr()),
+                PCWSTR::null(),
+                dir_ptr,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) > 32 {
+            return Ok(());
+        }
+    }
+
+    open::that(path).map_err(|e| format!("ファイルを開けませんでした ({}): {}", path.display(), e))
+}
+
 pub fn reveal_path(path: &Path) {
     #[cfg(windows)]
     {
