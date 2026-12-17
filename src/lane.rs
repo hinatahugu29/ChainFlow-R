@@ -75,6 +75,8 @@ pub struct Section {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
     pub is_loading: bool,
+    /// 直近の列挙に失敗した理由（アクセス拒否・ネットワーク切断など）
+    pub load_error: Option<String>,
     cached_indices: Vec<usize>,
     cache_key: Option<(SortMode, bool, FilterMode, String)>,
     entries_dirty: bool,
@@ -86,6 +88,7 @@ impl Section {
             path,
             entries: Vec::new(),
             is_loading: true,
+            load_error: None,
             cached_indices: Vec::new(),
             cache_key: None,
             entries_dirty: true,
@@ -95,7 +98,14 @@ impl Section {
     pub fn set_entries(&mut self, entries: Vec<DirEntry>) {
         self.entries = entries;
         self.is_loading = false;
+        self.load_error = None;
         self.entries_dirty = true;
+    }
+
+    /// 列挙失敗を記録する（表示中の一覧は残し、空フォルダと区別できるようにする）
+    pub fn set_load_error(&mut self, error: String) {
+        self.is_loading = false;
+        self.load_error = Some(error);
     }
 
     /// 後追い非同期で解決された `.lnk` ターゲットを反映する

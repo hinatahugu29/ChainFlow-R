@@ -327,7 +327,7 @@ pub fn spawn_convert_to_pdf(
     cancel_flag: Arc<AtomicBool>,
     paths: Vec<PathBuf>,
 ) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut reserved = HashSet::new();
         let mut planned: Vec<(PathBuf, PathBuf, OfficeKind)> = Vec::new();
         let mut affected = HashSet::new();

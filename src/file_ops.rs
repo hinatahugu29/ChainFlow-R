@@ -32,7 +32,7 @@ fn filetime_to_formatted(ft: windows::Win32::Foundation::FILETIME) -> (String, i
 /// 指定ディレクトリ内のエントリを Win32 `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`) で
 /// 1 往復一括列挙する（SMB ネットワークドライブ高速化・`.lnk` 解決は後追い非同期に分離）。
 #[cfg(windows)]
-pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
+pub fn read_directory_entries(path: &Path) -> Result<Vec<DirEntry>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::core::PCWSTR;
@@ -57,11 +57,15 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
         )
     };
 
-    let Ok(handle) = handle else {
-        return Vec::new();
+    let handle = match handle {
+        Ok(h) => h,
+        // 何も無いドライブ直下などでは "." すら返らず ERROR_FILE_NOT_FOUND になる → 空フォルダ扱い
+        Err(e) if (e.code().0 as u32) == 0x8007_0002 => return Ok(Vec::new()),
+        // アクセス拒否・ネットワーク切断・フォルダ消失などは空フォルダと区別して呼び出し元へ伝える
+        Err(e) => return Err(e.message().to_string().trim().to_string()),
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return Err("フォルダを開けませんでした".to_string());
     }
 
     let mut entries = Vec::new();
@@ -99,14 +103,14 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
         let _ = FindClose(handle);
     }
 
-    entries
+    Ok(entries)
 }
 
 /// 指定ディレクトリ内のエントリを同期列挙する（非 Windows 用フォールバック）
 #[cfg(not(windows))]
-pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
+pub fn read_directory_entries(path: &Path) -> Result<Vec<DirEntry>, String> {
     match std::fs::read_dir(path) {
-        Ok(read_dir) => read_dir
+        Ok(read_dir) => Ok(read_dir
             .filter_map(|e| e.ok())
             .map(|e| {
                 let entry_path = e.path();
@@ -138,8 +142,8 @@ pub fn read_directory_entries(path: &Path) -> Vec<DirEntry> {
                     resolved_dir_target: None,
                 }
             })
-            .collect(),
-        Err(_) => Vec::new(),
+            .collect::<Vec<_>>()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -244,85 +248,124 @@ pub fn is_same_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     norm_dest == norm_src || norm_dest.starts_with(&norm_src)
 }
 
-/// 任意のターゲットパス（リネーム済み含む）へファイルまたはディレクトリをコピーする
-pub fn copy_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
-    if src == target {
+/// 2 つのパスが同じ実体を指すかを判定する。
+/// Windows のファイルシステムは大文字小文字を区別しないため、実在すれば正規化して比較し、
+/// 実在しなければ（Windows では）大文字小文字を無視した文字列比較にフォールバックする。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    normalize_for_compare(a) == normalize_for_compare(b)
+}
+
+fn normalize_for_compare(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = s.trim_end_matches('\\');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// シンボリックリンク／ジャンクションを辿らずに「実体のディレクトリ」かどうかを判定する
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+fn path_entry_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+/// `src` を `target` へ書き込んだ時に上書きされてしまう既存項目を集める。
+/// 双方が実体フォルダの場合は中身をマージする前提で、衝突する子要素だけを再帰的に拾う。
+fn collect_overwrite_victims(src: &Path, target: &Path, out: &mut Vec<PathBuf>) {
+    if !path_entry_exists(target) {
+        return;
+    }
+    if is_real_dir(src) && is_real_dir(target) {
+        if let Ok(rd) = std::fs::read_dir(src) {
+            for entry in rd.flatten() {
+                collect_overwrite_victims(&entry.path(), &target.join(entry.file_name()), out);
+            }
+        }
+    } else {
+        out.push(target.to_path_buf());
+    }
+}
+
+/// 上書きされる既存項目を先にゴミ箱へ退避する（完全削除しないので後から復元できる）
+fn trash_overwrite_victims(src: &Path, target: &Path) -> Result<(), String> {
+    let mut victims = Vec::new();
+    collect_overwrite_victims(src, target, &mut victims);
+    if victims.is_empty() {
         return Ok(());
     }
-    let dest_parent = target
-        .parent()
-        .ok_or_else(|| format!("出力先の親ディレクトリが不明です: {}", target.display()))?;
-    if src.is_dir() && is_same_or_descendant(src, dest_parent) {
-        return Err(format!(
-            "自分自身または子フォルダへコピーできません: {}",
-            src.display()
-        ));
-    }
-
-    if src.is_dir() {
-        copy_dir_recursive(src, target)
-    } else {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("出力先フォルダ作成失敗 ({}): {}", parent.display(), e))?;
-        }
-        std::fs::copy(src, target)
-            .map(|_| ())
-            .map_err(|e| format!("コピー失敗 ({}): {}", src.display(), e))
-    }
+    move_to_trash(&victims).map_err(|e| format!("上書き対象をゴミ箱へ退避できませんでした: {}", e))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("フォルダ作成失敗 ({}): {}", dst.display(), e))?;
-    let read_dir = std::fs::read_dir(src)
-        .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
-
-    for entry in read_dir {
-        let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("コピー失敗 ({}): {}", src_path.display(), e))?;
-        }
-    }
-    Ok(())
+/// 任意のターゲットパス（リネーム済み含む）へファイルまたはディレクトリをコピーする
+pub fn copy_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    copy_to_exact_path_with_progress(src, target, &cancel, &mut |_| {})
 }
 
-/// 任意のターゲットパスへ移動する（別ドライブ時はコピー後に元を削除）
+/// 任意のターゲットパスへ移動する。
+/// - 同名の既存項目はゴミ箱へ退避してから置き換える（無言の完全削除はしない）
+/// - フォルダ同士はエクスプローラーと同様に中身をマージする
+/// - 別ドライブ時はコピー後に元を削除する
 pub fn move_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
-    if src == target {
+    if same_path(src, target) {
+        // 大文字小文字だけが違う場合は表記を合わせるリネームとして扱う
+        if src.file_name() != target.file_name() {
+            std::fs::rename(src, target)
+                .map_err(|e| format!("リネーム失敗 ({}): {}", src.display(), e))?;
+        }
         return Ok(());
     }
     let dest_parent = target
         .parent()
         .ok_or_else(|| format!("移動先の親ディレクトリが不明です: {}", target.display()))?;
-    if src.is_dir() && is_same_or_descendant(src, dest_parent) {
+    if is_real_dir(src) && is_same_or_descendant(src, dest_parent) {
         return Err(format!(
             "自分自身または子フォルダへ移動できません: {}",
             src.display()
         ));
     }
 
-    // 既存ターゲットがある場合は上書き前提のため先に整理する
-    if target.exists() && target != src {
-        if target.is_dir() {
-            let _ = std::fs::remove_dir_all(target);
-        } else {
-            let _ = std::fs::remove_file(target);
+    trash_overwrite_victims(src, target)?;
+    move_merge(src, target)
+}
+
+fn move_merge(src: &Path, target: &Path) -> Result<(), String> {
+    if !path_entry_exists(target) {
+        if std::fs::rename(src, target).is_ok() {
+            return Ok(());
         }
+        copy_to_exact_path(src, target)?;
+        return delete_entry_permanently(src)
+            .map_err(|e| format!("移動元の削除に失敗 ({}): {}", src.display(), e));
     }
-
-    if std::fs::rename(src, target).is_ok() {
-        return Ok(());
+    if is_real_dir(src) && is_real_dir(target) {
+        let read_dir = std::fs::read_dir(src)
+            .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
+        for entry in read_dir {
+            let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
+            move_merge(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        // 中身を移し終えた移動元フォルダを片付ける
+        return std::fs::remove_dir(src)
+            .map_err(|e| format!("移動元フォルダの削除に失敗 ({}): {}", src.display(), e));
     }
-
-    copy_to_exact_path(src, target)?;
-    delete_entry_permanently(src)
-        .map_err(|e| format!("移動元の削除に失敗 ({}): {}", src.display(), e))
+    Err(format!(
+        "移動先に同名の項目が残っているため移動できません: {}",
+        target.display()
+    ))
 }
 
 pub fn copy_entry(src: &Path, dest_dir: &Path) -> Result<(), String> {
@@ -351,7 +394,8 @@ pub fn rename_entry(from: &Path, to_name: &str) -> Result<PathBuf, String> {
     if from == target {
         return Ok(target);
     }
-    if target.exists() {
+    // 大文字小文字だけの変更（a.txt → A.txt）は同一実体なので許可する
+    if target.exists() && !same_path(from, &target) {
         return Err(format!("同名の項目が既に存在します: {}", trimmed));
     }
     std::fs::rename(from, &target)
@@ -462,6 +506,8 @@ pub fn contains_network_path(paths: &[PathBuf]) -> bool {
     paths.iter().any(|p| is_network_path(p))
 }
 
+// Windows の読み取り専用属性を外す用途なので、Unix での「全員書き込み可」になる警告は対象外
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_recursive(path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         let mut perms = meta.permissions();
@@ -470,7 +516,8 @@ fn clear_readonly_recursive(path: &Path) {
             let _ = std::fs::set_permissions(path, perms);
         }
     }
-    if path.is_dir() {
+    // ジャンクション先まで属性を書き換えないよう、実体フォルダだけを辿る
+    if is_real_dir(path) {
         if let Ok(rd) = std::fs::read_dir(path) {
             for entry in rd.flatten() {
                 clear_readonly_recursive(&entry.path());
@@ -535,7 +582,10 @@ pub fn spawn_load_directory(
     path: PathBuf,
 ) {
     rt.spawn_blocking(move || {
-        let entries = read_directory_entries(&path);
+        let (entries, error) = match read_directory_entries(&path) {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         let lnk_paths: Vec<PathBuf> = entries
             .iter()
             .filter(|e| {
@@ -552,6 +602,7 @@ pub fn spawn_load_directory(
             lane_id,
             path: path.clone(),
             entries,
+            error,
         });
 
         // `.lnk` ショートカットのフォルダ解決は一覧表示をブロックせず後追いで解決する
@@ -592,9 +643,13 @@ fn count_files_in_dir(dir: &Path) -> usize {
     };
     let mut count = 0usize;
     for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            count += count_files_in_dir(&p);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            count += count_files_in_dir(&entry.path());
+        } else if ft.is_symlink() && entry.path().is_dir() {
+            // ジャンクション／ディレクトリリンクは辿らない（コピー側と同じ扱い）
         } else {
             count += 1;
         }
@@ -626,8 +681,15 @@ where
         let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("種別取得失敗 ({}): {}", src_path.display(), e))?;
+        if ft.is_dir() {
             copy_dir_recursive_with_progress(&src_path, &dst_path, cancel_flag, on_item)?;
+        } else if ft.is_symlink() && src_path.is_dir() {
+            // ジャンクション／ディレクトリシンボリックリンクは辿らない。
+            // 「Application Data」のような自己参照リンクでの無限再帰を防ぐ（robocopy /XJ 相当）。
+            continue;
         } else {
             std::fs::copy(&src_path, &dst_path)
                 .map_err(|e| format!("コピー失敗 ({}): {}", src_path.display(), e))?;
@@ -649,7 +711,7 @@ where
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err("操作をキャンセルしました。".to_string());
     }
-    if src == target {
+    if same_path(src, target) {
         return Ok(());
     }
     let dest_parent = target
@@ -661,6 +723,8 @@ where
             src.display()
         ));
     }
+
+    trash_overwrite_victims(src, target)?;
 
     if src.is_dir() {
         copy_dir_recursive_with_progress(src, target, cancel_flag, on_item)
@@ -684,12 +748,14 @@ pub fn spawn_planned_transfer(
     pairs: Vec<(PathBuf, PathBuf)>,
     action: ClipboardAction,
 ) {
-    rt.spawn(async move {
+    // ファイル I/O は長時間ブロックするため tokio のワーカーではなくブロッキング用スレッドで実行する
+    rt.spawn_blocking(move || {
         let total = count_work_items(&pairs, action);
         let mut completed = 0usize;
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let mut succeeded_pairs = Vec::new();
+        let mut undo_pairs = Vec::new();
         let mut created_copies = Vec::new();
 
         let _ = tx.send(AppMessage::FileOperationProgress {
@@ -711,6 +777,8 @@ pub fn spawn_planned_transfer(
                 affected.insert(parent.to_path_buf());
             }
             let target_existed = target.exists();
+            // フォルダ同士のマージ移動は、取り消すと移動先に元からあった中身まで戻してしまうため Undo 対象外
+            let is_merge = target_existed && is_real_dir(&src) && is_real_dir(&target);
             let res = match action {
                 ClipboardAction::Copy => {
                     let tx_prog = tx.clone();
@@ -749,7 +817,12 @@ pub fn spawn_planned_transfer(
             };
             match res {
                 Ok(()) => match action {
-                    ClipboardAction::Move => succeeded_pairs.push((src, target)),
+                    ClipboardAction::Move => {
+                        if !is_merge {
+                            undo_pairs.push((src.clone(), target.clone()));
+                        }
+                        succeeded_pairs.push((src, target));
+                    }
                     ClipboardAction::Copy => {
                         if !target_existed {
                             created_copies.push(target);
@@ -776,8 +849,8 @@ pub fn spawn_planned_transfer(
         };
 
         let undo_record = match action {
-            ClipboardAction::Move if !succeeded_pairs.is_empty() => Some(UndoRecord::Move {
-                pairs: succeeded_pairs,
+            ClipboardAction::Move if !undo_pairs.is_empty() => Some(UndoRecord::Move {
+                pairs: undo_pairs,
             }),
             ClipboardAction::Copy if !created_copies.is_empty() => Some(UndoRecord::Copy {
                 created: created_copies,
@@ -797,7 +870,7 @@ pub fn spawn_planned_transfer(
 }
 
 pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name: String) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut affected = Vec::new();
         if let Some(parent) = from.parent() {
             affected.push(parent.to_path_buf());
@@ -825,7 +898,7 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
 }
 
 pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let affected: HashSet<PathBuf> = paths
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
@@ -848,7 +921,7 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
 }
 
 pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let mut removed_paths = Vec::new();
@@ -875,7 +948,7 @@ pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<P
 }
 
 pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: PathBuf) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut affected = Vec::new();
         if let Some(parent) = target.parent() {
             affected.push(parent.to_path_buf());
@@ -898,11 +971,13 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
 pub fn reveal_path(path: &Path) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
         let path_str = path.to_string_lossy().to_string();
         if path.is_file() {
+            // `.arg()` だと `"` が `\"` にエスケープされ explorer が解釈できないため、生の引数で渡す
             let _ = Command::new("explorer")
-                .arg(format!("/select,\"{}\"", path_str))
+                .raw_arg(format!("/select,\"{}\"", path_str))
                 .spawn();
         } else {
             let _ = Command::new("explorer").arg(&path_str).spawn();
@@ -1061,6 +1136,111 @@ mod tests {
 
         delete_entry_permanently(&f).expect("readonly file should be deleted");
         assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_merges_into_existing_folder_without_losing_files() {
+        let root = make_temp_dir("merge");
+        let src = root.join("a").join("docs");
+        let dst = root.join("b").join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("new.txt"), "new").unwrap();
+        std::fs::write(dst.join("keep.txt"), "keep").unwrap();
+
+        move_to_exact_path(&src, &dst).unwrap();
+
+        // 移動先にだけあったファイルが消えずに残り、移動元の中身が合流する
+        assert_eq!(std::fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(dst.join("new.txt")).unwrap(), "new");
+        assert!(!src.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_path_ignores_case_on_windows() {
+        let root = make_temp_dir("samepath");
+        let f = root.join("Report.txt");
+        std::fs::write(&f, "x").unwrap();
+        let variant = PathBuf::from(f.to_string_lossy().to_lowercase());
+        assert!(same_path(&f, &variant));
+        assert!(!same_path(&f, &root.join("other.txt")));
+        // 存在しないパス同士も大文字小文字を無視して比較する
+        assert!(same_path(Path::new(r"C:\NoSuch\A.txt"), Path::new(r"c:\nosuch\a.txt")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_to_case_variant_of_itself_keeps_file() {
+        let root = make_temp_dir("casevariant");
+        let f = root.join("data.txt");
+        std::fs::write(&f, "important").unwrap();
+        let variant = PathBuf::from(f.to_string_lossy().to_uppercase());
+
+        move_to_exact_path(&f, &variant).unwrap();
+        copy_to_exact_path(&f, &variant).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "important");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_allows_case_only_change() {
+        let root = make_temp_dir("casename");
+        let f = root.join("readme.txt");
+        std::fs::write(&f, "x").unwrap();
+        let renamed = rename_entry(&f, "README.txt").unwrap();
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["README.txt".to_string()]);
+        assert_eq!(renamed.file_name().unwrap(), "README.txt");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_does_not_follow_junction_loops() {
+        let root = make_temp_dir("junction");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        // 自分自身を指すジャンクション（管理者権限なしで作成できる）
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(src.join("loop"))
+            .arg(&src)
+            .output()
+            .expect("run mklink");
+        if !status.status.success() {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // 環境的に作れない場合はスキップ
+        }
+
+        let dst = root.join("dst");
+        assert_eq!(
+            count_work_items(&[(src.clone(), dst.clone())], ClipboardAction::Copy),
+            1
+        );
+        copy_to_exact_path(&src, &dst).unwrap();
+        assert!(dst.join("a.txt").exists());
+        assert!(!dst.join("loop").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_directory_entries_reports_missing_folder_as_error() {
+        let root = make_temp_dir("readerr");
+        assert!(read_directory_entries(&root).unwrap().is_empty());
+        assert!(read_directory_entries(&root.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

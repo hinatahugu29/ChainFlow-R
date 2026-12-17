@@ -199,22 +199,9 @@ pub fn show_central_lanes(
                                             180.0
                                         };
 
-                                        let estimated_total_w: f32 = lane
-                                            .columns
-                                            .iter()
-                                            .map(|c| {
-                                                if c.is_manual_width {
-                                                    c.width
-                                                } else {
-                                                    auto_w
-                                                }
-                                            })
-                                            .sum::<f32>()
-                                            + total_separator_w;
-                                        let max_h_scroll =
-                                            (estimated_total_w - inner_lane_w).max(0.0);
-                                        lane.h_scroll_offset =
-                                            lane.h_scroll_offset.clamp(0.0, max_h_scroll);
+                                        if col_count == 1 {
+                                            lane.h_scroll_offset = 0.0;
+                                        }
 
                                         let h_scroll_out = egui::ScrollArea::horizontal()
                                             .id_source((lane.id, "h_scroll"))
@@ -227,9 +214,13 @@ pub fn show_central_lanes(
                                                             lane.columns.iter_mut().enumerate()
                                                         {
                                                             ui.push_id(col_idx, |ui| {
-                                                                // 自動幅の列は上限なし（列が1つでもレーン右端まで広がる）。
-                                                                // 手動で幅を変えた列だけ 80〜1200px に制限する。
-                                                                if column.is_manual_width {
+                                                                // 1列だけの時は常にレーン幅いっぱいに広げる。
+                                                                // 2列以上では自動幅は上限なし、手動幅のみ 80〜1200px に制限する。
+                                                                if col_count == 1 {
+                                                                    column.width = final_net_w;
+                                                                    // 1列時の全幅は自動扱いにしておき、2列目を開いた時に手動幅（最大1200px）として固まらないようにする
+                                                                    column.is_manual_width = false;
+                                                                } else if column.is_manual_width {
                                                                     column.width =
                                                                         column.width.clamp(80.0, 1200.0);
                                                                 } else {
@@ -483,47 +474,49 @@ pub fn show_central_lanes(
                                                                     }
                                                                 }
 
-                                                                // カラム幅リサイズハンドル
-                                                                let res_rect =
-                                                                    egui::Rect::from_min_max(
-                                                                        egui::pos2(
-                                                                            col_resp.rect.max.x
-                                                                                - 4.0,
-                                                                            col_resp.rect.min.y,
-                                                                        ),
-                                                                        egui::pos2(
-                                                                            col_resp.rect.max.x
-                                                                                + 4.0,
-                                                                            col_resp.rect.max.y,
-                                                                        ),
+                                                                // カラム幅リサイズハンドル（2列以上ある時のみ有効）
+                                                                if col_count > 1 {
+                                                                    let res_rect =
+                                                                        egui::Rect::from_min_max(
+                                                                            egui::pos2(
+                                                                                col_resp.rect.max.x
+                                                                                    - 4.0,
+                                                                                col_resp.rect.min.y,
+                                                                            ),
+                                                                            egui::pos2(
+                                                                                col_resp.rect.max.x
+                                                                                    + 4.0,
+                                                                                col_resp.rect.max.y,
+                                                                            ),
+                                                                        );
+                                                                    let res_resp = ui.interact(
+                                                                        res_rect,
+                                                                        ui.id().with(("res", col_idx)),
+                                                                        egui::Sense::drag(),
                                                                     );
-                                                                let res_resp = ui.interact(
-                                                                    res_rect,
-                                                                    ui.id().with(("res", col_idx)),
-                                                                    egui::Sense::drag(),
-                                                                );
-                                                                if res_resp.dragged() {
-                                                                    actions.deferred_column_resize =
-                                                                        Some((
-                                                                            lane_idx,
-                                                                            col_idx,
-                                                                            res_resp.drag_delta().x,
-                                                                        ));
-                                                                }
-                                                                if res_resp.hovered()
-                                                                    || res_resp.dragged()
-                                                                {
-                                                                    ctx.set_cursor_icon(
-                                                                        egui::CursorIcon::ResizeHorizontal,
-                                                                    );
-                                                                    ui.painter().vline(
-                                                                        res_rect.center().x,
-                                                                        res_rect.y_range(),
-                                                                        egui::Stroke::new(
-                                                                            1.0_f32,
-                                                                            egui::Color32::WHITE,
-                                                                        ),
-                                                                    );
+                                                                    if res_resp.dragged() {
+                                                                        actions.deferred_column_resize =
+                                                                            Some((
+                                                                                lane_idx,
+                                                                                col_idx,
+                                                                                res_resp.drag_delta().x,
+                                                                            ));
+                                                                    }
+                                                                    if res_resp.hovered()
+                                                                        || res_resp.dragged()
+                                                                    {
+                                                                        ctx.set_cursor_icon(
+                                                                            egui::CursorIcon::ResizeHorizontal,
+                                                                        );
+                                                                        ui.painter().vline(
+                                                                            res_rect.center().x,
+                                                                            res_rect.y_range(),
+                                                                            egui::Stroke::new(
+                                                                                1.0_f32,
+                                                                                egui::Color32::WHITE,
+                                                                            ),
+                                                                        );
+                                                                    }
                                                                 }
                                                                 if col_idx + 1 < col_count {
                                                                     ui.add(

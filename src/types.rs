@@ -200,6 +200,8 @@ pub struct PendingTransfer {
     pub action: ClipboardAction,
     pub apply_all: Option<ConflictResolution>,
     pub planned_pairs: Vec<(PathBuf, PathBuf)>,
+    /// 貼り付けで同じフォルダへコピーした時に別名で複製するか
+    pub duplicate_in_place: bool,
     pub active_conflict: Option<ConflictPrompt>,
 }
 
@@ -245,6 +247,8 @@ pub enum AppMessage {
         lane_id: usize,
         path: PathBuf,
         entries: Vec<DirEntry>,
+        /// 列挙に失敗した場合の理由（アクセス拒否・ネットワーク切断など）。空フォルダとは区別する
+        error: Option<String>,
     },
     LnkTargetsResolved {
         lane_id: usize,

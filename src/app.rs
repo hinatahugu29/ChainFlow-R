@@ -658,7 +658,27 @@ impl FilerApp {
                     lane_id,
                     path,
                     mut entries,
+                    error,
                 } => {
+                    if let Some(err) = error {
+                        // 読めなかった時はキャッシュを汚さず、表示中の一覧（あれば）を残したままエラーを示す
+                        self.dir_cache.invalidate(&path);
+                        for tab in &mut self.tabs {
+                            if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
+                                for col in &mut lane.columns {
+                                    if let Some(sec) =
+                                        col.sections.iter_mut().find(|s| s.path == path)
+                                    {
+                                        sec.set_load_error(err);
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        ctx.request_repaint();
+                        continue;
+                    }
                     // 実体が再作成されていた場合は伏せ札を自動解除する
                     if !self.hidden_deleted_paths.is_empty() {
                         for e in &entries {
@@ -674,7 +694,10 @@ impl FilerApp {
                             for col in &mut lane.columns {
                                 if let Some(sec) = col.sections.iter_mut().find(|s| s.path == path)
                                 {
-                                    if sec.is_loading || sec.entries != entries {
+                                    if sec.is_loading
+                                        || sec.load_error.is_some()
+                                        || sec.entries != entries
+                                    {
                                         sec.set_entries(entries);
                                     }
                                     break;
@@ -788,6 +811,18 @@ impl FilerApp {
     }
 
     pub fn start_transfer(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, action: ClipboardAction) {
+        self.start_transfer_inner(paths, dest_dir, action, false);
+    }
+
+    /// `duplicate_in_place`: 同じフォルダへのコピー時に別名で複製するか（貼り付け時のみ true。
+    /// ドラッグで誤って同じフォルダへ落とした時に複製が増えないようにする）
+    fn start_transfer_inner(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        action: ClipboardAction,
+        duplicate_in_place: bool,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -795,6 +830,7 @@ impl FilerApp {
             remaining: VecDeque::from(paths),
             dest_dir,
             action,
+            duplicate_in_place,
             apply_all: None,
             planned_pairs: Vec::new(),
             active_conflict: None,
@@ -834,7 +870,15 @@ impl FilerApp {
                     continue;
                 };
                 let default_target = pending.dest_dir.join(name);
-                if src == default_target {
+                // Windows は大文字小文字を区別しないため、表記揺れのある同一パスも「同じ場所」とみなす。
+                // （別物と判定すると衝突ダイアログ →「上書き」で移動元自身を消してしまう）
+                if file_ops::same_path(&src, &default_target) {
+                    // 貼り付けで同じフォルダへコピーした時はエクスプローラー同様に別名で複製する
+                    if pending.duplicate_in_place && pending.action == ClipboardAction::Copy {
+                        pending
+                            .planned_pairs
+                            .push((src, file_ops::generate_unique_path(&default_target)));
+                    }
                     continue;
                 }
                 if default_target.exists() {
@@ -911,7 +955,7 @@ impl FilerApp {
                     let is_move = cb.action == ClipboardAction::Move;
                     let paths = cb.paths.clone();
                     let action = cb.action;
-                    self.start_transfer(paths, dest, action);
+                    self.start_transfer_inner(paths, dest, action, true);
                     if is_move {
                         self.clipboard = None;
                     }

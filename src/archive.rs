@@ -310,7 +310,7 @@ pub fn spawn_compress_to_zip(
     cancel_flag: Arc<AtomicBool>,
     paths: Vec<PathBuf>,
 ) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
 
@@ -353,7 +353,7 @@ pub fn spawn_extract_zips(
     cancel_flag: Arc<AtomicBool>,
     zip_paths: Vec<PathBuf>,
 ) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let total_zips = zip_paths.len().max(1);
@@ -444,7 +444,7 @@ mod tests {
 
         let zip_path = root.join("proj.zip");
         let cancel = AtomicBool::new(false);
-        compress_paths_to_zip(&[folder.clone()], &zip_path, &cancel, |_, _, _| {}).unwrap();
+        compress_paths_to_zip(std::slice::from_ref(&folder), &zip_path, &cancel, |_, _, _| {}).unwrap();
         assert!(zip_path.exists());
 
         // 元フォルダを削除してから展開 -> 二重フォルダ(proj/proj)にならず proj/hello.txt に展開されること

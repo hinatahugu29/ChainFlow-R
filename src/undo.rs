@@ -84,7 +84,8 @@ pub fn execute_undo_record(record: &UndoRecord) -> (Vec<PathBuf>, Vec<String>) {
             }
             if !to.exists() {
                 errors.push(format!("元に戻す対象が見つかりません: {}", to.display()));
-            } else if from.exists() {
+            } else if from.exists() && !file_ops::same_path(from, to) {
+                // 大文字小文字だけのリネームは from と to が同じ実体なので衝突扱いしない
                 errors.push(format!(
                     "元の名前が既に使用されているため中止しました: {}",
                     from.display()
@@ -115,7 +116,7 @@ pub fn execute_undo_record(record: &UndoRecord) -> (Vec<PathBuf>, Vec<String>) {
 }
 
 pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
-    rt.spawn(async move {
+    rt.spawn_blocking(move || {
         let (removed_paths, restored_paths) = match &record {
             UndoRecord::Move { pairs } => (
                 pairs.iter().map(|(_, d)| d.clone()).collect(),

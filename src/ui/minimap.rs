@@ -27,6 +27,21 @@ pub fn compute_minimap_scroll_offset(
     target.clamp(0.0, max_scroll)
 }
 
+/// ミニマップ上でのホイール入力から新しいスクロールオフセットを計算する
+pub fn compute_minimap_wheel_scroll(
+    current_offset: f32,
+    wheel_y: f32,
+    content_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    // ホイール下（負）で下方向へ、ホイール上（正）で上方向へスクロール
+    (current_offset - wheel_y * 2.5).clamp(0.0, max_scroll)
+}
+
 pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: Option<usize>) {
     let active_tab_idx = app.active_tab_idx;
 
@@ -125,6 +140,24 @@ pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: 
                         t.scroll_offset = new_offset;
                     }
                 }
+            } else if map_resp.hovered() {
+                let wheel_y = ctx.input(|i| {
+                    if i.smooth_scroll_delta.y != 0.0 {
+                        i.smooth_scroll_delta.y
+                    } else {
+                        i.raw_scroll_delta.y
+                    }
+                });
+                if wheel_y != 0.0 {
+                    if let Some(t) = app.tabs.get_mut(active_tab_idx) {
+                        t.scroll_offset = compute_minimap_wheel_scroll(
+                            t.scroll_offset,
+                            wheel_y,
+                            content_h,
+                            viewport_h,
+                        );
+                    }
+                }
             }
         });
 }
@@ -152,5 +185,15 @@ mod tests {
         // 中央付近クリック: 750 を中心に表示 → 750 - 300 = 450
         let mid = compute_minimap_scroll_offset(250.0, s, 1500.0, 600.0);
         assert!((mid - 450.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn minimap_wheel_scroll_moves_and_clamps() {
+        // 下スクロール（wheel_y < 0）でオフセット増加
+        assert_eq!(compute_minimap_wheel_scroll(0.0, -40.0, 1500.0, 600.0), 100.0);
+        // 上スクロール（wheel_y > 0）で 0 未満にならない
+        assert_eq!(compute_minimap_wheel_scroll(50.0, 40.0, 1500.0, 600.0), 0.0);
+        // 上限（900）を超えない
+        assert_eq!(compute_minimap_wheel_scroll(850.0, -100.0, 1500.0, 600.0), 900.0);
     }
 }

@@ -58,8 +58,11 @@ pub struct FrameActions {
 }
 
 /// カラム幅のリサイズを対象カラムへ直接適用する（最小80px・最大1200px）
-/// 合計幅を固定しないため、縮小時に右端カラムが画面内へ確実に戻る。
+/// ペインが 1 列だけの時は常にレーン幅いっぱいを使うため変更しない。
 pub fn apply_column_resize(lane: &mut Lane, c_idx: usize, delta: f32) {
+    if lane.columns.len() < 2 {
+        return;
+    }
     if let Some(col) = lane.columns.get_mut(c_idx) {
         col.width = (col.width + delta).clamp(80.0, 1200.0);
         col.is_manual_width = true;
@@ -660,10 +663,16 @@ mod tests {
     fn column_resize_adjusts_target_within_bounds() {
         let mut lane = Lane::new(0, PathBuf::from("C:\\"));
         let mut c0 = Column::new(vec![Section::new(PathBuf::from("C:\\"))]);
-        let mut c1 = Column::new(vec![Section::new(PathBuf::from("C:\\a"))]);
         c0.width = 200.0;
-        c1.width = 200.0;
         lane.columns.push(c0);
+
+        // 1列だけの時は幅変更しないこと
+        apply_column_resize(&mut lane, 0, 50.0);
+        assert_eq!(lane.columns[0].width, 200.0);
+        assert!(!lane.columns[0].is_manual_width);
+
+        let mut c1 = Column::new(vec![Section::new(PathBuf::from("C:\\a"))]);
+        c1.width = 200.0;
         lane.columns.push(c1);
 
         apply_column_resize(&mut lane, 0, 50.0);

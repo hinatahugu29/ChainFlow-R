@@ -3,7 +3,10 @@ use eframe::egui;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 use zip::ZipArchive;
 
@@ -76,6 +79,8 @@ pub struct PreviewCache {
     tx: Sender<PreviewResult>,
     rx: Receiver<PreviewResult>,
     thumb_texture: Option<(u64, egui::TextureHandle)>,
+    /// バックグラウンド側から最新世代を参照し、追い越された読み込みを始める前に打ち切るための共有値
+    latest_generation: Arc<AtomicU64>,
 }
 
 impl Default for PreviewCache {
@@ -88,6 +93,7 @@ impl Default for PreviewCache {
             tx,
             rx,
             thumb_texture: None,
+            latest_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -139,6 +145,7 @@ impl PreviewCache {
 
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.latest_generation.store(self.generation, Ordering::Relaxed);
         self.current_path = None;
         self.content = PreviewContent::Empty;
         self.thumb_texture = None;
@@ -169,6 +176,7 @@ impl PreviewCache {
 
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
+        self.latest_generation.store(gen, Ordering::Relaxed);
         self.current_path = path.map(Path::to_path_buf);
         self.thumb_texture = None;
 
@@ -181,7 +189,14 @@ impl PreviewCache {
                 self.content = PreviewContent::Loading;
                 let tx = self.tx.clone();
                 let ctx_clone = ctx.clone();
+                let latest = self.latest_generation.clone();
                 rt.spawn_blocking(move || {
+                    // カーソルを素早く動かした時に、途中の項目まで重い読み込み（ネットワーク越し等）をしないよう
+                    // 少し待ってからまだ最新の要求かを確認する
+                    std::thread::sleep(Duration::from_millis(80));
+                    if latest.load(Ordering::Relaxed) != gen {
+                        return;
+                    }
                     let content = load_preview_content(&path_buf);
                     let _ = tx.send(PreviewResult {
                         generation: gen,
@@ -654,8 +669,8 @@ fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, us
         }
 
         // BGRA -> RGBA（一部サムネイルは alpha=0 のため不透明補正）
-        let all_alpha_zero = pixels.chunks_exact(4).all(|px| px[3] == 0);
-        for px in pixels.chunks_exact_mut(4) {
+        let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if all_alpha_zero {
                 px[3] = 255;

@@ -206,6 +206,9 @@ pub fn show_section_header(
 
         if section.is_loading {
             ui.spinner();
+        } else if let Some(err) = &section.load_error {
+            ui.label(egui::RichText::new("⚠").color(egui::Color32::from_rgb(240, 180, 60)))
+                .on_hover_text(format!("このフォルダを読み込めませんでした:\n{}", err));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -311,7 +314,7 @@ pub fn show_column_context_menu(
             ui.separator();
             if ui.button("📋 このフォルダのパスをコピー").clicked() {
                 ctx.copy_text(format_paths_for_copy(
-                    &[sec.path.clone()],
+                    std::slice::from_ref(&sec.path),
                     PathCopyKind::Full,
                 ));
                 ui.close_menu();

@@ -320,8 +320,8 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
         app.fav_drop_target_idx = None;
     }
 
-    if app.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down()) {
-        if app.sidebar_drop_hover {
+    if app.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down())
+        && app.sidebar_drop_hover {
             if let Some(paths) = app.dragging_paths.take() {
                 for path in paths {
                     let name = path
@@ -339,7 +339,6 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
             }
             app.sidebar_drop_hover = false;
         }
-    }
 
     if fav_changed {
         app.quick_access.save();

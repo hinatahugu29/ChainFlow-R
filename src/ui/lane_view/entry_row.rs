@@ -1,6 +1,6 @@
 use eframe::egui;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::archive;
 use crate::drag_handler;
@@ -39,16 +39,16 @@ pub struct EntryRowState<'a> {
 fn collect_target_paths(
     is_selected: bool,
     selected_set: Option<&HashSet<PathBuf>>,
-    fallback: &PathBuf,
+    fallback: &Path,
 ) -> Vec<PathBuf> {
     if is_selected {
         let mut ps: Vec<PathBuf> = selected_set
             .map(|s| s.iter().cloned().collect())
-            .unwrap_or_else(|| vec![fallback.clone()]);
+            .unwrap_or_else(|| vec![fallback.to_path_buf()]);
         ps.sort();
         ps
     } else {
-        vec![fallback.clone()]
+        vec![fallback.to_path_buf()]
     }
 }
 
@@ -94,7 +94,7 @@ pub fn show_entry_row(
 
         let show_detailed_meta =
             rctx.view_mode == ViewMode::Detailed && rctx.column_width >= 260.0;
-        let meta_w = if show_detailed_meta { 158.0 } else { 0.0 };
+        let meta_w = if show_detailed_meta { 168.0 } else { 0.0 };
         let name_max_w = (ui.available_width() - meta_w - 6.0).max(40.0);
         let (name_rect, mut resp) = ui.allocate_exact_size(
             egui::vec2(name_max_w, 20.0),
