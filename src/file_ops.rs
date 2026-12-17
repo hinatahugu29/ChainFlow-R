@@ -665,7 +665,7 @@ pub enum CopyEvent<'a> {
     Bytes { path: &'a Path, done: u64, total: u64 },
 }
 
-const CANCELLED_MSG: &str = "操作をキャンセルしました。";
+pub(crate) const CANCELLED_MSG: &str = "操作をキャンセルしました。";
 
 /// 1 ファイルをコピーする。Windows では `CopyFileExW` を使い、
 /// バイト単位の進捗通知と「ファイルの途中でのキャンセル」に対応する（途中で止めた場合の出力は OS が削除する）。

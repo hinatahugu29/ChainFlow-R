@@ -80,7 +80,12 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                     });
                 ui.separator();
             }
-            if let Some(sheet) = sheets.get(active_sheet) {
+            if sheets.get(active_sheet).is_some_and(|s| !s.loaded) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("シートを読み込み中...");
+                });
+            } else if let Some(sheet) = sheets.get(active_sheet) {
                 ui.label(
                     egui::RichText::new(format!(
                         "{} 行 × {} 列（先頭 {} 行を表示）",
@@ -183,7 +188,8 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
     }
 
     if let Some(idx) = select_sheet {
-        app.preview_cache.set_active_sheet(idx);
+        let ctx = ui.ctx().clone();
+        app.preview_cache.set_active_sheet(idx, &app.rt, &ctx);
     }
 }
 

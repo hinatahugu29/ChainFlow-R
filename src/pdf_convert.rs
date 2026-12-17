@@ -113,7 +113,48 @@ fn find_soffice_path() -> Option<PathBuf> {
 }
 
 /// LibreOffice (`soffice --headless --convert-to pdf`) で単一ファイルを変換する
-fn convert_with_libreoffice(soffice: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+/// LibreOffice 1 ファイルあたりの変換上限時間（固まったプロセスを待ち続けないため）
+const LIBREOFFICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// パスを `file:///C:/...` 形式の URL にする（LibreOffice の `-env:UserInstallation` 用）。
+/// 英数字と一部記号以外は UTF-8 バイト単位でパーセントエンコードする。
+pub fn path_to_file_url(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+    let mut out = String::from("file:///");
+    for b in s.trim_start_matches('/').bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// 子プロセスとその子孫をまとめて終了する（soffice.exe は soffice.bin を起動するため）
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn convert_with_libreoffice(
+    soffice: &Path,
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let temp_dir = std::env::temp_dir().join(format!(
         "chainflow_lo_{}_{}",
         std::process::id(),
@@ -125,34 +166,89 @@ fn convert_with_libreoffice(soffice: &Path, src: &Path, dst: &Path) -> Result<()
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("一時フォルダの作成に失敗しました: {}", e))?;
 
-    let mut cmd = Command::new(soffice);
-    cmd.args([
-        "--headless",
-        "--norestore",
-        "--convert-to",
-        "pdf",
-        "--outdir",
-    ])
-    .arg(&temp_dir)
-    .arg(src)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    // 使い捨てのユーザープロファイルを使い、起動中の LibreOffice へ処理が渡されるのを防ぐ
+    let out_dir = temp_dir.join("out");
+    let profile_dir = temp_dir.join("profile");
+    let stderr_path = temp_dir.join("stderr.txt");
+    let result = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("一時フォルダの作成に失敗しました: {}", e))?;
+        let stderr_file = std::fs::File::create(&stderr_path)
+            .map_err(|e| format!("一時ファイルの作成に失敗しました: {}", e))?;
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = Command::new(soffice);
+        cmd.arg(format!("-env:UserInstallation={}", path_to_file_url(&profile_dir)))
+            .args([
+                "--headless",
+                "--norestore",
+                "--nolockcheck",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+            ])
+            .arg(&out_dir)
+            .arg(src)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("LibreOffice の起動に失敗しました: {}", e));
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let result = match output {
-        Ok(out) if out.status.success() => {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("LibreOffice の起動に失敗しました: {}", e))?;
+
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => {
+                    kill_process_tree(&mut child);
+                    return Err(format!("LibreOffice の監視に失敗しました: {}", e));
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                kill_process_tree(&mut child);
+                return Err(crate::file_ops::CANCELLED_MSG.to_string());
+            }
+            if started.elapsed() > LIBREOFFICE_TIMEOUT {
+                kill_process_tree(&mut child);
+                return Err(format!(
+                    "LibreOffice の変換が {} 秒以内に終わらなかったため中止しました: {}",
+                    LIBREOFFICE_TIMEOUT.as_secs(),
+                    src.display()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+
+        if !status.success() {
+            let stderr = std::fs::read_to_string(&stderr_path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            return Err(format!(
+                "LibreOffice 変換エラー ({}): {}",
+                src.display(),
+                if stderr.is_empty() {
+                    format!("exit code {:?}", status.code())
+                } else {
+                    stderr
+                }
+            ));
+        }
+        Ok(())
+    })();
+
+    let result = match result {
+        Ok(()) => {
             let stem = src
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("document");
-            let produced = temp_dir.join(format!("{}.pdf", stem));
+            let produced = out_dir.join(format!("{}.pdf", stem));
             if produced.exists() {
                 std::fs::rename(&produced, dst)
                     .or_else(|_| {
@@ -166,18 +262,6 @@ fn convert_with_libreoffice(soffice: &Path, src: &Path, dst: &Path) -> Result<()
                     src.display()
                 ))
             }
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(format!(
-                "LibreOffice 変換エラー ({}): {}",
-                src.display(),
-                if stderr.is_empty() {
-                    format!("exit code {:?}", out.status.code())
-                } else {
-                    stderr
-                }
-            ))
         }
         Err(e) => Err(e),
     };
@@ -193,8 +277,11 @@ const MS_OFFICE_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $jobsPath = $env:CHAINFLOW_PDF_JOBS
 $cancelPath = $env:CHAINFLOW_PDF_CANCEL
+# Dummy password: protected files fail immediately instead of showing an invisible prompt
+$noPw = '__chainflow_no_password__'
 $raw = [System.IO.File]::ReadAllText($jobsPath, [System.Text.Encoding]::UTF8)
-$jobs = @($raw | ConvertFrom-Json)
+# Windows PowerShell 5.1 emits a JSON array as ONE pipeline object; unroll it explicitly
+$jobs = @($raw | ConvertFrom-Json | ForEach-Object { $_ })
 
 $word = $null
 $excel = $null
@@ -233,7 +320,7 @@ try {
                         continue
                     }
                 }
-                $doc = $word.Documents.Open($src, $false, $true)
+                $doc = $word.Documents.Open($src, $false, $true, $false, $noPw, $noPw, $false, $noPw, $noPw)
                 try {
                     $doc.ExportAsFixedFormat($dst, 17)
                 } finally {
@@ -259,7 +346,8 @@ try {
                         continue
                     }
                 }
-                $wb = $excel.Workbooks.Open($src, 0, $true)
+                # (WriteResPassword is NOT passed: a dummy one makes Excel refuse even unprotected books)
+                $wb = $excel.Workbooks.Open($src, 0, $true, 5, $noPw)
                 try {
                     if ($wb.Worksheets.Count -ge 1) {
                         $sheet = $wb.Worksheets.Item(1)
@@ -288,7 +376,7 @@ try {
                         continue
                     }
                 }
-                $pres = $ppt.Presentations.Open($src, -1, 0, 0)
+                $pres = $ppt.Presentations.Open("${src}::${noPw}::${noPw}", -1, 0, 0)
                 try {
                     $pres.SaveAs($dst, 32)
                 } finally {
@@ -532,7 +620,7 @@ pub fn spawn_convert_to_pdf(
                         total,
                         current_item: format!("{} (LibreOffice)", item_name),
                     });
-                    if let Err(e) = convert_with_libreoffice(&soffice, src, dst) {
+                    if let Err(e) = convert_with_libreoffice(&soffice, src, dst, &cancel_flag) {
                         errors.push(e);
                     }
                     completed += 1;
@@ -565,6 +653,73 @@ pub fn spawn_convert_to_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 実機の Office / LibreOffice を使う確認用テスト。
+    /// `CHAINFLOW_PDF_TEST_DIR` に plain.docx / pw.docx などを置いて
+    /// `cargo test -- --ignored office_conversion` で実行する。
+    #[test]
+    #[ignore]
+    fn office_conversion_skips_password_protected_files() {
+        let Some(dir) = std::env::var_os("CHAINFLOW_PDF_TEST_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let names = ["plain.docx", "pw.docx", "plain.xlsx", "pw.xlsx", "plain.pptx", "pw.pptx"];
+        let paths: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).filter(|p| p.exists()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        spawn_convert_to_pdf(&Runtime::new().unwrap(), tx, 1, Arc::new(AtomicBool::new(false)), paths);
+        let errors = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(240)).expect("timed out") {
+                AppMessage::FileOperationFinished { errors, .. } => break errors,
+                _ => continue,
+            }
+        };
+        eprintln!("elapsed {:?}, errors: {:#?}", started.elapsed(), errors);
+        for n in ["plain.docx", "plain.xlsx", "plain.pptx"] {
+            if dir.join(n).exists() {
+                assert!(dir.join(n).with_extension("pdf").exists(), "{} の PDF がない", n);
+            }
+        }
+        let protected = names.iter().filter(|n| n.starts_with("pw") && dir.join(n).exists()).count();
+        assert_eq!(errors.len(), protected, "{:?}", errors);
+    }
+
+    #[test]
+    #[ignore]
+    fn libreoffice_converts_with_isolated_profile() {
+        let (Some(dir), Some(soffice)) = (
+            std::env::var_os("CHAINFLOW_PDF_TEST_DIR").map(PathBuf::from),
+            find_soffice_path(),
+        ) else {
+            return;
+        };
+        let dst = dir.join("plain_lo.pdf");
+        let _ = std::fs::remove_file(&dst);
+        convert_with_libreoffice(&soffice, &dir.join("plain.docx"), &dst, &AtomicBool::new(false))
+            .unwrap();
+        assert!(dst.exists());
+        // 中止フラグが立っていれば即座にキャンセル扱いで返る
+        let cancelled = convert_with_libreoffice(
+            &soffice,
+            &dir.join("plain.docx"),
+            &dir.join("cancelled.pdf"),
+            &AtomicBool::new(true),
+        );
+        assert_eq!(cancelled, Err(crate::file_ops::CANCELLED_MSG.to_string()));
+        assert!(!dir.join("cancelled.pdf").exists());
+    }
+
+    #[test]
+    fn file_url_encodes_spaces_and_non_ascii() {
+        assert_eq!(
+            path_to_file_url(Path::new(r"C:\Users\A B\テスト")),
+            "file:///C:/Users/A%20B/%E3%83%86%E3%82%B9%E3%83%88"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\C:\tmp\p")),
+            "file:///C:/tmp/p"
+        );
+    }
 
     #[test]
     fn detects_office_extensions_case_insensitively() {

@@ -1,5 +1,6 @@
 use calamine::{open_workbook_auto, Data, Reader};
 use eframe::egui;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub struct SheetPreview {
     pub rows: Vec<Vec<String>>,
     pub total_rows: usize,
     pub total_cols: usize,
+    /// false のシートは名前だけ分かっている状態（タブを選んだ時に読み込む）
+    pub loaded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,9 +69,17 @@ pub enum PreviewContent {
     Error(String),
 }
 
-struct PreviewResult {
-    generation: u64,
-    content: PreviewContent,
+enum PreviewResult {
+    Content {
+        generation: u64,
+        content: PreviewContent,
+    },
+    /// Excel の 2 枚目以降のシートを選んだ時に追加で読み込んだ結果
+    Sheet {
+        generation: u64,
+        index: usize,
+        sheet: Result<SheetPreview, String>,
+    },
 }
 
 pub struct PreviewCache {
@@ -79,6 +90,8 @@ pub struct PreviewCache {
     tx: Sender<PreviewResult>,
     rx: Receiver<PreviewResult>,
     thumb_texture: Option<(u64, egui::TextureHandle)>,
+    /// 読み込み中のシート番号（同じシートを何度もクリックしても二重に読まないため）
+    loading_sheets: HashSet<usize>,
     /// バックグラウンド側から最新世代を参照し、追い越された読み込みを始める前に打ち切るための共有値
     latest_generation: Arc<AtomicU64>,
 }
@@ -93,6 +106,7 @@ impl Default for PreviewCache {
             tx,
             rx,
             thumb_texture: None,
+            loading_sheets: HashSet::new(),
             latest_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -103,16 +117,37 @@ impl PreviewCache {
         self.content.clone()
     }
 
-    pub fn set_active_sheet(&mut self, idx: usize) {
+    /// 表示するシートを切り替える。まだ読み込んでいない Excel シートならバックグラウンドで読み込む
+    pub fn set_active_sheet(&mut self, idx: usize, rt: &Runtime, ctx: &egui::Context) {
+        let mut needs_load: Option<String> = None;
         if let PreviewContent::Table {
             sheets,
             active_sheet,
         } = Arc::make_mut(&mut self.content)
         {
-            if idx < sheets.len() {
+            if let Some(sheet) = sheets.get(idx) {
                 *active_sheet = idx;
+                if !sheet.loaded && !self.loading_sheets.contains(&idx) {
+                    needs_load = Some(sheet.name.clone());
+                }
             }
         }
+        let (Some(sheet_name), Some(path)) = (needs_load, self.current_path.clone()) else {
+            return;
+        };
+        self.loading_sheets.insert(idx);
+        let gen = self.generation;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        rt.spawn_blocking(move || {
+            let sheet = read_excel_sheet(&path, &sheet_name);
+            let _ = tx.send(PreviewResult::Sheet {
+                generation: gen,
+                index: idx,
+                sheet,
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn thumbnail_texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
@@ -149,14 +184,40 @@ impl PreviewCache {
         self.current_path = None;
         self.content = Arc::new(PreviewContent::Empty);
         self.thumb_texture = None;
+        self.loading_sheets.clear();
     }
 
     /// バックグラウンドで完了したプレビュー読み込み結果を反映する
     pub fn poll(&mut self) {
         while let Ok(res) = self.rx.try_recv() {
-            if res.generation == self.generation {
-                self.content = Arc::new(res.content);
-                self.thumb_texture = None;
+            match res {
+                PreviewResult::Content {
+                    generation,
+                    content,
+                } if generation == self.generation => {
+                    self.content = Arc::new(content);
+                    self.thumb_texture = None;
+                }
+                PreviewResult::Sheet {
+                    generation,
+                    index,
+                    sheet,
+                } if generation == self.generation => {
+                    self.loading_sheets.remove(&index);
+                    if let PreviewContent::Table { sheets, .. } = Arc::make_mut(&mut self.content) {
+                        if let Some(slot) = sheets.get_mut(index) {
+                            match sheet {
+                                Ok(s) => *slot = s,
+                                Err(e) => {
+                                    // 失敗したシートはエラー内容を 1 行の表として見せ、再読込を繰り返さない
+                                    slot.rows = vec![vec![e]];
+                                    slot.loaded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -179,6 +240,7 @@ impl PreviewCache {
         self.latest_generation.store(gen, Ordering::Relaxed);
         self.current_path = path.map(Path::to_path_buf);
         self.thumb_texture = None;
+        self.loading_sheets.clear();
 
         match path {
             None => {
@@ -198,7 +260,7 @@ impl PreviewCache {
                         return;
                     }
                     let content = load_preview_content(&path_buf);
-                    let _ = tx.send(PreviewResult {
+                    let _ = tx.send(PreviewResult::Content {
                         generation: gen,
                         content,
                     });
@@ -448,6 +510,7 @@ pub fn read_delimited_table_preview(path: &Path, sep: char) -> PreviewContent {
             rows,
             total_rows,
             total_cols: max_cols,
+            loaded: true,
         }],
         active_sheet: 0,
     }
@@ -472,6 +535,29 @@ fn format_excel_cell(cell: &Data) -> String {
     }
 }
 
+fn sheet_from_range(name: String, range: &calamine::Range<Data>) -> SheetPreview {
+    let (total_rows, total_cols) = range.get_size();
+    let rows = range
+        .rows()
+        .take(MAX_TABLE_ROWS)
+        .map(|row| {
+            row.iter()
+                .take(MAX_TABLE_COLS)
+                .map(format_excel_cell)
+                .collect()
+        })
+        .collect();
+    SheetPreview {
+        name,
+        rows,
+        total_rows,
+        total_cols,
+        loaded: true,
+    }
+}
+
+/// Excel のプレビュー。シートを丸ごと読むと巨大なブックでメモリと時間を使うため、
+/// 最初に読めたシートだけを読み込み、残りは名前だけ持っておいてタブ選択時に読み込む。
 pub fn read_excel_preview(path: &Path) -> PreviewContent {
     let mut workbook = match open_workbook_auto(path) {
         Ok(wb) => wb,
@@ -485,35 +571,42 @@ pub fn read_excel_preview(path: &Path) -> PreviewContent {
         .collect();
 
     let mut sheets = Vec::new();
+    let mut active_sheet = None;
     for name in sheet_names {
-        if let Ok(range) = workbook.worksheet_range(&name) {
-            let (total_rows, total_cols) = range.get_size();
-            let mut rows = Vec::new();
-            for row in range.rows().take(MAX_TABLE_ROWS) {
-                let cells: Vec<String> = row
-                    .iter()
-                    .take(MAX_TABLE_COLS)
-                    .map(format_excel_cell)
-                    .collect();
-                rows.push(cells);
+        if active_sheet.is_none() {
+            // 先頭から順に、実際に読めた最初のシートを表示対象にする（グラフシート等は読めない）
+            if let Ok(range) = workbook.worksheet_range(&name) {
+                active_sheet = Some(sheets.len());
+                sheets.push(sheet_from_range(name, &range));
+                continue;
             }
-            sheets.push(SheetPreview {
-                name,
-                rows,
-                total_rows,
-                total_cols,
-            });
         }
+        sheets.push(SheetPreview {
+            name,
+            rows: Vec::new(),
+            total_rows: 0,
+            total_cols: 0,
+            loaded: false,
+        });
     }
 
-    if sheets.is_empty() {
-        PreviewContent::Error("表示可能なシートが見つかりません。".to_string())
-    } else {
-        PreviewContent::Table {
+    match active_sheet {
+        Some(active_sheet) => PreviewContent::Table {
             sheets,
-            active_sheet: 0,
-        }
+            active_sheet,
+        },
+        None => PreviewContent::Error("表示可能なシートが見つかりません。".to_string()),
     }
+}
+
+/// 指定した 1 シートだけを読み込む（タブ切り替え時の遅延読み込み用）
+pub fn read_excel_sheet(path: &Path, name: &str) -> Result<SheetPreview, String> {
+    let mut workbook =
+        open_workbook_auto(path).map_err(|e| format!("Excel 読み込み失敗: {}", e))?;
+    let range = workbook
+        .worksheet_range(name)
+        .map_err(|e| format!("シート「{}」を読み込めません: {}", name, e))?;
+    Ok(sheet_from_range(name.to_string(), &range))
 }
 
 /// `.docx` の `word/document.xml` から段落テキストを抜粋する
@@ -715,6 +808,94 @@ fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// インライン文字列だけを使った最小構成の .xlsx を作る
+    fn write_test_xlsx(path: &Path, sheets: &[(&str, &[&str])]) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let mut zw = zip::ZipWriter::new(File::create(path).unwrap());
+        let opt = SimpleFileOptions::default();
+        let mut put = |name: &str, body: String| {
+            zw.start_file(name, opt).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        };
+        let mut ct = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#);
+        let mut wb = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#);
+        let mut rels = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
+        for (i, (name, cells)) in sheets.iter().enumerate() {
+            let n = i + 1;
+            ct.push_str(&format!(r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#));
+            wb.push_str(&format!(r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#));
+            rels.push_str(&format!(r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#));
+            let rows: String = cells
+                .iter()
+                .enumerate()
+                .map(|(r, v)| format!(r#"<row r="{0}"><c r="A{0}" t="inlineStr"><is><t>{1}</t></is></c></row>"#, r + 1, v))
+                .collect();
+            put(
+                &format!("xl/worksheets/sheet{n}.xml"),
+                format!(r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#),
+            );
+        }
+        ct.push_str("</Types>");
+        wb.push_str("</sheets></workbook>");
+        rels.push_str("</Relationships>");
+        put("[Content_Types].xml", ct);
+        put("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_string());
+        put("xl/workbook.xml", wb);
+        put("xl/_rels/workbook.xml.rels", rels);
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn excel_preview_loads_other_sheets_on_demand() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_xlsx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.xlsx");
+        write_test_xlsx(&path, &[("一枚目", &["a1", "a2"]), ("二枚目", &["b1", "b2", "b3"])]);
+
+        // 最初のシートだけが読み込まれ、2 枚目は名前だけ
+        match read_excel_preview(&path) {
+            PreviewContent::Table { sheets, active_sheet } => {
+                assert_eq!(active_sheet, 0);
+                assert_eq!(sheets.len(), 2);
+                assert!(sheets[0].loaded);
+                assert_eq!(sheets[0].rows, vec![vec!["a1".to_string()], vec!["a2".to_string()]]);
+                assert_eq!(sheets[1].name, "二枚目");
+                assert!(!sheets[1].loaded);
+                assert!(sheets[1].rows.is_empty());
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        // タブを選ぶとバックグラウンドで読み込まれる
+        let rt = Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = PreviewCache::default();
+        cache.request_update(Some(&path), &rt, &ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while matches!(*cache.content(), PreviewContent::Loading) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            cache.poll();
+        }
+        cache.set_active_sheet(1, &rt, &ctx);
+        loop {
+            cache.poll();
+            if let PreviewContent::Table { sheets, active_sheet } = &*cache.content() {
+                assert_eq!(*active_sheet, 1);
+                if sheets[1].loaded {
+                    assert_eq!(sheets[1].total_rows, 3);
+                    assert_eq!(sheets[1].rows[2], vec!["b3".to_string()]);
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "sheet was not loaded");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn text_preview_truncates_large_files() {
