@@ -1,7 +1,6 @@
-use jwalk::WalkDir;
 use rayon::prelude::*;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -10,6 +9,87 @@ use unicode_normalization::UnicodeNormalization;
 use crate::search::types::{SearchEntry, SearchMessage};
 
 /// 指定フォルダ以下を走査してスナップショットを作る。`cancel` が立ったら途中で打ち切り、結果は送らない。
+fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> SearchEntry {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let norm_name = name.nfkc().collect::<String>().to_lowercase();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    SearchEntry {
+        name,
+        path,
+        size: meta.len(),
+        mtime,
+        norm_name,
+    }
+}
+
+/// `root` 以下のファイルを並列に列挙する。中止された場合は None。
+///
+/// Windows の `std::fs::DirEntry::metadata()` は列挙（FindNextFile）で得た情報をそのまま使うため、
+/// ファイル 1 件ごとに追加の問い合わせが発生しない（jwalk の `metadata()` は毎回 stat していた）。
+/// シンボリックリンク・ジャンクションは辿らない。
+pub fn collect_entries(
+    root: &Path,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(usize) + Sync),
+) -> Option<Vec<SearchEntry>> {
+    let count = AtomicUsize::new(0);
+    let entries = walk_dir(root, cancel, &count, on_progress);
+    if cancel.load(Ordering::Relaxed) {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+const PROGRESS_STEP: usize = 1000;
+
+fn walk_dir(
+    dir: &Path,
+    cancel: &AtomicBool,
+    count: &AtomicUsize,
+    on_progress: &(dyn Fn(usize) + Sync),
+) -> Vec<SearchEntry> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            subdirs.push(entry.path());
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                files.push(make_entry(entry.path(), &meta));
+                let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_multiple_of(PROGRESS_STEP) {
+                    on_progress(n);
+                }
+            }
+        }
+        // シンボリックリンク・ジャンクションは is_dir/is_file のどちらでもないため辿らない
+    }
+    let nested: Vec<Vec<SearchEntry>> = subdirs
+        .par_iter()
+        .map(|d| walk_dir(d, cancel, count, on_progress))
+        .collect();
+    for mut v in nested {
+        files.append(&mut v);
+    }
+    files
+}
+
 pub fn spawn_snapshot_worker(
     tab_id: usize,
     root_path: PathBuf,
@@ -32,54 +112,16 @@ pub fn spawn_snapshot_worker(
             return;
         }
 
-        let mut results = Vec::new();
-        let mut count = 0;
-        let batch_size = 1000;
-
-        for entry in WalkDir::new(&root_path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if cancel.load(Ordering::Relaxed) {
-                return;
+        let progress_tx = std::sync::Mutex::new(tx.clone());
+        let on_progress = |count: usize| {
+            if let Ok(t) = progress_tx.lock() {
+                let _ = t.send(SearchMessage::SnapshotProgress { tab_id, count });
             }
-            if entry.file_type().is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let norm_name = name.nfkc().collect::<String>().to_lowercase();
-                let path = entry.path();
-
-                let mut size = 0;
-                let mut mtime = 0;
-
-                if let Ok(meta) = entry.metadata() {
-                    size = meta.len();
-                    if let Ok(modified) = meta.modified() {
-                        if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                            mtime = duration.as_secs() as i64;
-                        }
-                    }
-                }
-
-                results.push(SearchEntry {
-                    name,
-                    path,
-                    size,
-                    mtime,
-                    norm_name,
-                });
-
-                count += 1;
-                if count % batch_size == 0 {
-                    let _ = tx.send(SearchMessage::SnapshotProgress { tab_id, count });
-                    repaint();
-                }
-            }
-        }
-
-        if cancel.load(Ordering::Relaxed) {
+            repaint();
+        };
+        let Some(results) = collect_entries(&root_path, &cancel, &on_progress) else {
             return;
-        }
+        };
         let _ = tx.send(SearchMessage::SnapshotFinished {
             tab_id,
             entries: results,
@@ -181,6 +223,26 @@ mod tests {
         let res_pipe = filter_snapshot(&snap, "notes |");
         assert_eq!(res_pipe.len(), 1);
         assert_eq!(res_pipe[0].name, "notes.txt");
+    }
+
+    #[test]
+    fn collect_entries_lists_nested_files_with_metadata() {
+        let root = std::env::temp_dir().join(format!("chainflow_r_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(root.join("top.txt"), b"12345").unwrap();
+        std::fs::write(root.join("a").join("b").join("Deep.TXT"), b"1").unwrap();
+
+        let mut got = collect_entries(&root, &AtomicBool::new(false), &|_| {}).unwrap();
+        got.sort_by(|x, y| x.name.cmp(&y.name));
+        let names: Vec<&str> = got.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Deep.TXT", "top.txt"]);
+        assert_eq!(got[1].size, 5);
+        assert_eq!(got[0].norm_name, "deep.txt");
+        assert!(got[1].mtime > 0);
+
+        assert!(collect_entries(&root, &AtomicBool::new(true), &|_| {}).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

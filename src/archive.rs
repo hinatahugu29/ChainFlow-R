@@ -12,6 +12,60 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::types::AppMessage;
 
+/// ZIP の日時（タイムゾーンなし・ローカル時刻として記録される）を SystemTime に変換する
+fn zip_time_to_system(dt: zip::DateTime) -> Option<std::time::SystemTime> {
+    use chrono::TimeZone;
+    chrono::Local
+        .with_ymd_and_hms(
+            dt.year() as i32,
+            dt.month() as u32,
+            dt.day() as u32,
+            dt.hour() as u32,
+            dt.minute() as u32,
+            dt.second() as u32,
+        )
+        .earliest()
+        .map(std::time::SystemTime::from)
+}
+
+/// ファイルの更新日時を ZIP の日時（ローカル時刻）に変換する。ZIP で表せない 1980 年より前などは None
+fn system_time_to_zip(t: std::time::SystemTime) -> Option<zip::DateTime> {
+    use chrono::{Datelike, Timelike};
+    let local: chrono::DateTime<chrono::Local> = t.into();
+    zip::DateTime::from_date_and_time(
+        u16::try_from(local.year()).ok()?,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    )
+    .ok()
+}
+
+/// 展開したファイル／フォルダの更新日時を設定する（失敗しても展開自体は成功扱い）
+fn set_path_modified(path: &Path, time: std::time::SystemTime, is_dir: bool) {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        opts.access_mode(FILE_WRITE_ATTRIBUTES);
+        if is_dir {
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_dir;
+        opts.write(true);
+    }
+    if let Ok(f) = opts.open(path) {
+        let _ = f.set_modified(time);
+    }
+}
+
 pub fn is_zip_file(path: &Path) -> bool {
     !path.is_dir()
         && path
@@ -214,6 +268,14 @@ where
             .unwrap_or(zip_name.as_str());
         on_progress(idx, total, display_name);
 
+        let mut options = options;
+        if let Some(dt) = std::fs::metadata(src)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(system_time_to_zip)
+        {
+            options = options.last_modified_time(dt);
+        }
         if *is_dir {
             writer
                 .add_directory(zip_name, options)
@@ -264,9 +326,16 @@ where
     let mut has_nested_or_dir = false;
 
     for i in 0..entry_count {
+        // by_index_raw は復号しないため、パスワード付きの項目でもエラーにならず中身を確認できる
         let entry = archive
-            .by_index(i)
+            .by_index_raw(i)
             .map_err(|e| format!("ZIP エントリ読み込み失敗: {}", e))?;
+        if entry.encrypted() {
+            return Err(format!(
+                "パスワード付きの ZIP には対応していません。エクスプローラーや 7-Zip などで展開してください: {}",
+                zip_path.display()
+            ));
+        }
         let decoded = decode_zip_entry_name(entry.name_raw());
         let Some(rel) = sanitize_zip_rel_path(&decoded) else {
             continue;
@@ -286,26 +355,54 @@ where
         None
     };
 
-    let (extract_root, strip_prefix): (PathBuf, Option<OsString>) = match single_root_dir {
-        Some(top_name) => {
-            let direct_target = parent.join(&top_name);
-            if !direct_target.exists() {
-                (parent.to_path_buf(), None)
-            } else {
-                let unique = generate_unique_dir_path(&direct_target);
-                (unique, Some(top_name))
+    // created_dir: 今回新しく作るフォルダ（中止・失敗時はこれを丸ごと削除して半端な状態を残さない）
+    let (extract_root, strip_prefix, created_dir): (PathBuf, Option<OsString>, PathBuf) =
+        match single_root_dir {
+            Some(top_name) => {
+                let direct_target = parent.join(&top_name);
+                if !direct_target.exists() {
+                    (parent.to_path_buf(), None, direct_target)
+                } else {
+                    let unique = generate_unique_dir_path(&direct_target);
+                    (unique.clone(), Some(top_name), unique)
+                }
             }
-        }
-        None => {
-            let unique = generate_unique_dir_path(&parent.join(zip_stem));
-            (unique, None)
-        }
-    };
+            None => {
+                let unique = generate_unique_dir_path(&parent.join(zip_stem));
+                (unique.clone(), None, unique)
+            }
+        };
 
     std::fs::create_dir_all(&extract_root)
         .map_err(|e| format!("展開先フォルダの作成失敗 ({}): {}", extract_root.display(), e))?;
 
+    let result = extract_entries(
+        &mut archive,
+        &extract_root,
+        strip_prefix.as_ref(),
+        cancel_flag,
+        &mut on_progress,
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&created_dir);
+    }
+    result.map(|_| extract_root)
+}
+
+fn extract_entries<F>(
+    archive: &mut ZipArchive<File>,
+    extract_root: &Path,
+    strip_prefix: Option<&OsString>,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let entry_count = archive.len();
     let total = entry_count.max(1);
+    // フォルダの日時は中身を書き込むと更新されてしまうため、最後にまとめて設定する
+    let mut dir_times: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for i in 0..entry_count {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("ZIP 展開が中断されました。".to_string());
@@ -319,7 +416,7 @@ where
             continue;
         };
 
-        let effective_rel = if let Some(prefix) = &strip_prefix {
+        let effective_rel = if let Some(prefix) = strip_prefix {
             match rel.strip_prefix(Path::new(prefix)) {
                 Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
                 Ok(_) => continue,
@@ -335,10 +432,14 @@ where
             .and_then(|n| n.to_str())
             .unwrap_or(&decoded);
         on_progress(i, total, item_label);
+        let modified = entry.last_modified().and_then(zip_time_to_system);
 
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("フォルダ作成失敗 ({}): {}", out_path.display(), e))?;
+            if let Some(t) = modified {
+                dir_times.push((out_path.clone(), t));
+            }
         } else {
             if let Some(p) = out_path.parent() {
                 std::fs::create_dir_all(p)
@@ -348,12 +449,20 @@ where
                 .map_err(|e| format!("ファイル作成失敗 ({}): {}", out_path.display(), e))?;
             io::copy(&mut entry, &mut out_file)
                 .map_err(|e| format!("展開書き込み失敗 ({}): {}", out_path.display(), e))?;
+            if let Some(t) = modified {
+                let _ = out_file.set_modified(t);
+            }
         }
 
         on_progress(i + 1, total, item_label);
     }
 
-    Ok(extract_root)
+    // 深い階層から順に設定する（親より先に子を処理しても親の日時が書き換わらないように）
+    dir_times.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, t) in dir_times {
+        set_path_modified(&dir, t, true);
+    }
+    Ok(())
 }
 
 pub fn spawn_compress_to_zip(
@@ -536,6 +645,78 @@ mod tests {
             std::fs::read_to_string(root.join("bundle").join("b.txt")).unwrap(),
             "2"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_roundtrip_preserves_modified_times() {
+        let root = make_temp_dir("mtime");
+        let folder = root.join("keep");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let file = folder.join("sub").join("old.txt");
+        std::fs::write(&file, b"x").unwrap();
+        // 2015-06-15 12:34:56 頃（ローカル時刻）。ZIP の日時は 2 秒単位なので偶数秒にする
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_434_371_696);
+        File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        set_path_modified(&folder.join("sub"), old, true);
+
+        let zip_path = root.join("keep.zip");
+        let cancel = AtomicBool::new(false);
+        compress_paths_to_zip(std::slice::from_ref(&folder), &zip_path, &cancel, |_, _, _| {}).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        extract_zip_smart(&zip_path, &cancel, |_, _, _| {}).unwrap();
+
+        let diff = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap().modified().unwrap();
+            m.duration_since(old).unwrap_or_else(|e| e.duration()).as_secs()
+        };
+        assert!(diff(&file) <= 2, "file mtime off by {}s", diff(&file));
+        assert!(diff(&folder.join("sub")) <= 2, "dir mtime off by {}s", diff(&folder.join("sub")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancelled_extract_removes_partial_folder() {
+        let root = make_temp_dir("cancel_extract");
+        let f1 = root.join("a.txt");
+        let f2 = root.join("b.txt");
+        std::fs::write(&f1, b"1").unwrap();
+        std::fs::write(&f2, b"2").unwrap();
+        let zip_path = root.join("bundle.zip");
+        let cancel = AtomicBool::new(false);
+        compress_paths_to_zip(&[f1, f2], &zip_path, &cancel, |_, _, _| {}).unwrap();
+
+        // 1 件目を展開した直後に中止する
+        let cancel = AtomicBool::new(false);
+        let result = extract_zip_smart(&zip_path, &cancel, |done, _, _| {
+            if done >= 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(result.is_err());
+        assert!(!root.join("bundle").exists(), "partial folder should be removed");
+        assert!(zip_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_zip_reports_friendly_error_without_creating_folder() {
+        use std::io::Write;
+        use zip::unstable::write::FileOptionsExt;
+        let root = make_temp_dir("encrypted");
+        let zip_path = root.join("secret.zip");
+        let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
+        zw.start_file("a.txt", SimpleFileOptions::default().with_deprecated_encryption(b"pw"))
+            .unwrap();
+        zw.write_all(b"hidden").unwrap();
+        zw.finish().unwrap();
+
+        let err = extract_zip_smart(&zip_path, &AtomicBool::new(false), |_, _, _| {}).unwrap_err();
+        assert!(err.contains("パスワード付き"), "{}", err);
+        assert!(!root.join("secret").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
