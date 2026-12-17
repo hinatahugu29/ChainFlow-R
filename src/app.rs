@@ -42,6 +42,9 @@ pub struct FilerApp {
     pub theme: FileTheme,
     pub quick_access: QuickAccessConfig,
     pub drives: Vec<PathBuf>,
+    /// USB メモリの抜き差しなどを検知するため、直近に確認したドライブのビットマスクと確認時刻
+    drive_mask: u32,
+    last_drive_check: std::time::Instant,
     pub standard_folders: Vec<QuickAccessItem>,
     pub external_tools: Vec<ExternalTool>,
     pub recent_paths: Vec<PathBuf>,
@@ -59,6 +62,10 @@ pub struct FilerApp {
 
     // ファイル操作
     pub clipboard: Option<Clipboard>,
+    /// 内部クリップボードを記録した時点の OS クリップボード番号（変わったら他アプリでコピーされた）
+    clipboard_seq: u32,
+    /// 裏で解決中のネットワーク上のショートカット（解決後にフォルダとして開き直す）
+    pending_lnk_open: Option<(usize, usize, usize, PathBuf)>,
     /// `(対象パス, 編集文字列, 初回フォーカス要求フラグ)`
     pub renaming_path: Option<(PathBuf, String, bool)>,
     pub last_errors: Vec<String>,
@@ -121,6 +128,8 @@ impl FilerApp {
             active_col_idx: None,
             theme,
             quick_access,
+            drive_mask: session::logical_drive_mask(),
+            last_drive_check: std::time::Instant::now(),
             drives,
             standard_folders,
             external_tools,
@@ -135,6 +144,8 @@ impl FilerApp {
             fav_drop_target_idx: None,
             sidebar_drop_hover: false,
             clipboard: None,
+            clipboard_seq: 0,
+            pending_lnk_open: None,
             renaming_path: None,
             last_errors: Vec::new(),
             pending_transfer: None,
@@ -489,6 +500,7 @@ impl FilerApp {
     ) {
         let mut load_targets = Vec::new();
         let mut lane_id = 0;
+        let mut pending_lnks: Vec<PathBuf> = Vec::new();
 
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             tab.last_active_lane_idx = lane_idx;
@@ -523,21 +535,27 @@ impl FilerApp {
                     let mut sorted: Vec<_> = selected_set.iter().cloned().collect();
                     sorted.sort();
                     for path in sorted {
-                        // 実体ディレクトリ、または .lnk が指すディレクトリを透過的に展開
-                        let target_dir = if path.is_dir() {
-                            Some(path.clone())
-                        } else {
-                            lane.columns
-                                .get(col_idx)
-                                .and_then(|c| {
-                                    c.sections.iter().find_map(|s| {
-                                        s.entries
-                                            .iter()
-                                            .find(|e| e.path == path)
-                                            .and_then(|e| e.resolved_dir_target.clone())
-                                    })
-                                })
-                                .or_else(|| crate::shortcut_lnk::resolve_lnk_dir_target(&path))
+                        // 実体ディレクトリ、または .lnk が指すディレクトリを透過的に展開する。
+                        // 一覧取得時の情報を使い、UI スレッドで is_dir() 等の I/O（SMB だと固まる）をしない。
+                        let entry = lane.columns.get(col_idx).and_then(|c| {
+                            c.sections
+                                .iter()
+                                .find_map(|s| s.entries.iter().find(|e| e.path == path))
+                        });
+                        let target_dir = match entry {
+                            Some(e) if e.is_dir => Some(path.clone()),
+                            Some(e) if e.resolved_dir_target.is_some() => e.resolved_dir_target.clone(),
+                            Some(_) if is_lnk_path(&path) => {
+                                if file_ops::is_network_path(&path) {
+                                    // 後追い解決がまだ終わっていない：裏で解決し、終わったら開き直す
+                                    pending_lnks.push(path.clone());
+                                    None
+                                } else {
+                                    crate::shortcut_lnk::resolve_lnk_dir_target(&path)
+                                }
+                            }
+                            Some(_) => None,
+                            None => path.is_dir().then(|| path.clone()),
                         };
                         if let Some(dir) = target_dir {
                             new_dirs.push(dir);
@@ -584,6 +602,20 @@ impl FilerApp {
 
         for path in load_targets {
             self.load_directory_for_section(lane_id, path);
+        }
+        if let Some(lnk) = pending_lnks.into_iter().next() {
+            self.pending_lnk_open = Some((tab_idx, lane_idx, col_idx, lnk.clone()));
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                if let Some(target) = crate::shortcut_lnk::resolve_lnk_dir_target(&lnk) {
+                    let dir_path = lnk.parent().map(Path::to_path_buf).unwrap_or_default();
+                    let _ = tx.send(AppMessage::LnkTargetsResolved {
+                        lane_id,
+                        dir_path,
+                        resolved: vec![(lnk, target)],
+                    });
+                }
+            });
         }
         self.mark_session_dirty();
     }
@@ -729,6 +761,22 @@ impl FilerApp {
                                 }
                             }
                             break;
+                        }
+                    }
+                    // 解決待ちだったショートカットがまだ単独選択されていれば、フォルダとして開き直す
+                    if let Some((t, l, c, lnk)) = self.pending_lnk_open.take() {
+                        let still_selected = self
+                            .tabs
+                            .get(t)
+                            .and_then(|tab| tab.lanes.get(l))
+                            .and_then(|lane| lane.selected_paths.get(c))
+                            .is_some_and(|sel| sel.len() == 1 && sel.contains(&lnk));
+                        if resolved.iter().any(|(p, _)| p == &lnk) {
+                            if still_selected {
+                                self.select_entries(t, l, c, vec![lnk], false, false);
+                            }
+                        } else {
+                            self.pending_lnk_open = Some((t, l, c, lnk));
                         }
                     }
                 }
@@ -943,25 +991,45 @@ impl FilerApp {
         match op {
             FileOpAction::Copy(paths) => {
                 drag_handler::copy_to_clipboard(paths.clone());
+                self.clipboard_seq = drag_handler::clipboard_sequence();
                 self.clipboard = Some(Clipboard {
                     paths,
                     action: ClipboardAction::Copy,
                 });
             }
             FileOpAction::Cut(paths) => {
+                // エクスプローラーへ貼り付けた時も「移動」になるよう OS のクリップボードにも載せる
+                drag_handler::set_clipboard_files(paths.clone(), true);
+                self.clipboard_seq = drag_handler::clipboard_sequence();
                 self.clipboard = Some(Clipboard {
                     paths,
                     action: ClipboardAction::Move,
                 });
             }
             FileOpAction::Paste(dest) => {
-                if let Some(cb) = &self.clipboard {
-                    let is_move = cb.action == ClipboardAction::Move;
-                    let paths = cb.paths.clone();
-                    let action = cb.action;
-                    self.start_transfer_inner(paths, dest, action, true);
-                    if is_move {
+                // OS のクリップボードを正とする（エクスプローラー等でコピー／切り取りしたファイルも貼り付けられる）。
+                // 開けなかった時だけ内部の記録にフォールバックする。
+                let source = match drag_handler::read_clipboard_files() {
+                    Ok(Some((paths, is_cut))) => {
+                        let action = if is_cut {
+                            ClipboardAction::Move
+                        } else {
+                            ClipboardAction::Copy
+                        };
+                        Some((paths, action))
+                    }
+                    Ok(None) => {
+                        // テキスト等に置き換わっている：古い内部クリップボードを誤って貼り付けない
                         self.clipboard = None;
+                        None
+                    }
+                    Err(()) => self.clipboard.as_ref().map(|cb| (cb.paths.clone(), cb.action)),
+                };
+                if let Some((paths, action)) = source {
+                    self.start_transfer_inner(paths, dest, action, true);
+                    if action == ClipboardAction::Move {
+                        self.clipboard = None;
+                        drag_handler::clear_clipboard();
                     }
                 }
             }
@@ -1078,12 +1146,32 @@ impl FilerApp {
     }
 }
 
+fn is_lnk_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
 impl eframe::App for FilerApp {
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         self.save_session_now();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ドライブの追加・取り外しを 1 秒ごとに確認する（GetLogicalDrives は I/O を伴わない軽い呼び出し）
+        if self.last_drive_check.elapsed() >= Duration::from_secs(1) {
+            self.last_drive_check = std::time::Instant::now();
+            let mask = session::logical_drive_mask();
+            if mask != self.drive_mask {
+                self.drive_mask = mask;
+                self.drives = session::drives_from_mask(mask);
+            }
+        }
+
+        // 他アプリで別の物をコピーしたら、ステータスバーの「コピー n件」表示などに使う内部記録を捨てる
+        if self.clipboard.is_some() && drag_handler::clipboard_sequence() != self.clipboard_seq {
+            self.clipboard = None;
+        }
         // ファイル操作実行中の終了ガード
         if ctx.input(|i| i.viewport().close_requested())
             && self.active_file_op.is_some()

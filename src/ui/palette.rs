@@ -44,6 +44,7 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                             ("📋 コピー (Ctrl+C)".to_string(), "copy".to_string()),
                             ("✂ 切り取り (Ctrl+X)".to_string(), "cut".to_string()),
                             ("⚙ 設定フォルダを開く".to_string(), "open_config_dir".to_string()),
+                            ("🔄 外部ツール定義 (tools.json) を再読み込み".to_string(), "reload_tools".to_string()),
                         ];
                         for (idx, tool) in app.external_tools.iter().enumerate() {
                             all_commands.push((
@@ -127,6 +128,12 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                         if let Err(e) = tools::launch_terminal(&current_path) {
                                             app.last_errors = vec![e];
                                         }
+                                        close_palette = true;
+                                    }
+                                    "reload_tools" => {
+                                        app.external_tools = tools::load_external_tools(
+                                            &crate::session::config_path(tools::TOOLS_FILE),
+                                        );
                                         close_palette = true;
                                     }
                                     "open_config_dir" => {

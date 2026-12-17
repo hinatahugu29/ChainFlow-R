@@ -6,6 +6,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
+/// イベントが途切れなくても（大量コピー中など）この間隔で一度は反映する
+const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(2);
 
 /// 現在開いているフォルダのみを非再帰で監視し、300ms デバウンス付きで変更通知を返すウォッチャー
 pub struct DirWatcher {
@@ -13,7 +15,8 @@ pub struct DirWatcher {
     rx: Receiver<PathBuf>,
     watched: HashSet<PathBuf>,
     failed: HashSet<PathBuf>,
-    pending: HashMap<PathBuf, Instant>,
+    /// 変更待ちのフォルダ → (最初のイベント時刻, 最後のイベント時刻)
+    pending: HashMap<PathBuf, (Instant, Instant)>,
 }
 
 impl DirWatcher {
@@ -98,14 +101,17 @@ impl DirWatcher {
         let now = Instant::now();
         while let Ok(p) = self.rx.try_recv() {
             if let Some(matched) = self.match_watched_dir(&p) {
-                self.pending.insert(matched, now);
+                self.pending
+                    .entry(matched)
+                    .and_modify(|(_, last)| *last = now)
+                    .or_insert((now, now));
             }
         }
 
         let ready: Vec<PathBuf> = self
             .pending
             .iter()
-            .filter(|(_, ts)| now.duration_since(**ts) >= DEBOUNCE_DURATION)
+            .filter(|(_, (first, last))| is_ready(now, *first, *last))
             .map(|(p, _)| p.clone())
             .collect();
 
@@ -114,6 +120,14 @@ impl DirWatcher {
         }
 
         (ready, !self.pending.is_empty())
+    }
+
+    #[cfg(test)]
+    fn push_event_at(&mut self, dir: PathBuf, at: Instant) {
+        self.pending
+            .entry(dir)
+            .and_modify(|(_, last)| *last = at)
+            .or_insert((at, at));
     }
 
     fn match_watched_dir(&self, candidate: &Path) -> Option<PathBuf> {
@@ -132,6 +146,11 @@ impl DirWatcher {
         }
         None
     }
+}
+
+/// 最後のイベントから一定時間静かになったか、最初のイベントから最大待ち時間が経ったら反映する
+fn is_ready(now: Instant, first: Instant, last: Instant) -> bool {
+    now.duration_since(last) >= DEBOUNCE_DURATION || now.duration_since(first) >= MAX_DEBOUNCE_WAIT
 }
 
 #[cfg(test)]
@@ -163,5 +182,34 @@ mod tests {
         let (ready, pending) = dw.poll_changed_dirs();
         assert!(ready.is_empty());
         assert!(!pending);
+    }
+
+    #[test]
+    fn continuous_events_still_flush_after_max_wait() {
+        let start = Instant::now();
+        // 最後のイベント直後なので通常は待つ
+        assert!(!is_ready(start + Duration::from_millis(100), start, start + Duration::from_millis(50)));
+        // イベントが続いていても最大待ち時間を過ぎれば反映する
+        assert!(is_ready(
+            start + MAX_DEBOUNCE_WAIT,
+            start,
+            start + MAX_DEBOUNCE_WAIT - Duration::from_millis(10)
+        ));
+        // 静かになれば通常のデバウンスで反映する
+        assert!(is_ready(start + Duration::from_millis(400), start, start + Duration::from_millis(50)));
+
+        let (_tx, rx) = channel();
+        let mut dw = DirWatcher {
+            watcher: None,
+            rx,
+            watched: HashSet::new(),
+            failed: HashSet::new(),
+            pending: HashMap::new(),
+        };
+        let old = Instant::now() - Duration::from_secs(3);
+        dw.push_event_at(PathBuf::from(r"C:\busy"), old);
+        dw.push_event_at(PathBuf::from(r"C:\busy"), Instant::now());
+        let (ready, _) = dw.poll_changed_dirs();
+        assert_eq!(ready, vec![PathBuf::from(r"C:\busy")]);
     }
 }

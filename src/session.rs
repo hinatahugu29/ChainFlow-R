@@ -127,15 +127,28 @@ pub fn collect_standard_folders() -> Vec<QuickAccessItem> {
     standard_folders
 }
 
-pub fn collect_drives() -> Vec<PathBuf> {
-    let mut drives = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let p = PathBuf::from(format!("{}:\\", letter as char));
-        if p.exists() {
-            drives.push(p);
-        }
+/// 存在するドライブ文字のビットマスク（bit0 = A:）。
+/// `GetLogicalDrives` は I/O を伴わないので、切断されたネットワークドライブがあっても待たされない。
+pub fn logical_drive_mask() -> u32 {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }
     }
-    drives
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn drives_from_mask(mask: u32) -> Vec<PathBuf> {
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+        .collect()
+}
+
+pub fn collect_drives() -> Vec<PathBuf> {
+    drives_from_mask(logical_drive_mask())
 }
 
 pub fn build_app_session(

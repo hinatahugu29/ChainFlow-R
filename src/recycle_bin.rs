@@ -65,13 +65,36 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn eq_path_ignore_case(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('/', "\\");
-        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-        s.trim_end_matches('\\').to_lowercase()
+fn normalize_for_compare(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// 親フォルダを正規化したパス（8.3 短縮名 `RUNNER~1` や大文字小文字の揺れを吸収する）。
+/// 元の項目はゴミ箱へ移って存在しないので、実在する親フォルダだけを正規化する。
+fn canonical_with_parent(p: &Path) -> String {
+    match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(cp) => normalize_for_compare(&cp.join(name)),
+            Err(_) => normalize_for_compare(p),
+        },
+        _ => normalize_for_compare(p),
+    }
+}
+
+/// 同じ場所を指すかを判定する。ゴミ箱内の件数が多くても重くならないよう、
+/// まずファイル名だけを比べ、一致した時だけ親フォルダを正規化して比べる
+fn same_original_path(recorded: &Path, original: &Path) -> bool {
+    let name_eq = match (recorded.file_name(), original.file_name()) {
+        (Some(a), Some(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        _ => false,
     };
-    norm(a) == norm(b)
+    if !name_eq {
+        return false;
+    }
+    normalize_for_compare(recorded) == normalize_for_compare(original)
+        || canonical_with_parent(recorded) == canonical_with_parent(original)
 }
 
 /// 元のパスに対応する最新の `($I, $R)` ペアをゴミ箱から探す
@@ -94,7 +117,7 @@ fn find_recycled_item(original: &Path) -> Option<(PathBuf, PathBuf)> {
             let Some(info) = parse_info_file(&bytes) else {
                 continue;
             };
-            if !eq_path_ignore_case(&info.original_path, original) {
+            if !same_original_path(&info.original_path, original) {
                 continue;
             }
             let data_path = sid_dir.path().join(format!("$R{}", suffix));
@@ -202,6 +225,40 @@ mod tests {
 
         restore(&f).expect("restore from recycle bin");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "precious");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 8.3 短縮名（`LONGFO~1` 形式）のパスで削除しても、ゴミ箱側の長い名前と照合できること
+    #[cfg(windows)]
+    #[test]
+    fn restore_matches_short_name_paths() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let root = std::env::temp_dir().join(format!(
+            "chainflow_r_recycle_long_directory_name_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        let short_root = if len > 0 && len < buf.len() {
+            PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
+        } else {
+            root.clone()
+        };
+
+        let f_short = short_root.join("short_name_restore.txt");
+        std::fs::write(&f_short, "short").unwrap();
+        crate::file_ops::move_to_trash(std::slice::from_ref(&f_short)).unwrap();
+
+        restore(&f_short).expect("restore via short-name path");
+        assert_eq!(std::fs::read_to_string(root.join("short_name_restore.txt")).unwrap(), "short");
 
         let _ = std::fs::remove_dir_all(&root);
     }

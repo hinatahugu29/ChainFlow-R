@@ -52,7 +52,14 @@ pub fn compute_status_summary(app: &FilerApp) -> StatusSummary {
     let selected_count = selected_set.map_or(0, |s| s.len());
     let mut selected_bytes = 0u64;
     if let (Some(col), Some(sel)) = (col, selected_set) {
-        if !sel.is_empty() {
+        if !sel.is_empty() && sel.len() >= total_items {
+            // 全選択（Ctrl+A）時は 1 件ずつ選択集合を引かずにそのまま合計する
+            for sec in &col.sections {
+                for entry in sec.entries.iter().filter(|e| !e.is_dir) {
+                    selected_bytes = selected_bytes.saturating_add(entry.size);
+                }
+            }
+        } else if !sel.is_empty() {
             for sec in &col.sections {
                 for entry in sec.entries.iter() {
                     if !entry.is_dir && sel.contains(&entry.path) {

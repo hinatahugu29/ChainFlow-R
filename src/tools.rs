@@ -57,9 +57,14 @@ pub fn launch_search_tool(current_dir: &Path) -> Result<(), String> {
 pub fn launch_terminal(current_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "powershell", "-NoExit"])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        // cmd.exe は UNC パス（\\server\share）をカレントにできず C:\Windows で開いてしまうため、
+        // PowerShell を直接起動して Set-Location で移動する
+        Command::new("powershell.exe")
+            .args(["-NoExit", "-Command", &powershell_set_location(current_dir)])
             .current_dir(current_dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("ターミナルの起動に失敗しました: {}", e))
@@ -69,6 +74,14 @@ pub fn launch_terminal(current_dir: &Path) -> Result<(), String> {
         let _ = current_dir;
         Err("このOSではターミナル起動が未対応です。".to_string())
     }
+}
+
+/// PowerShell の単一引用符リテラルでパスへ移動するコマンドを作る（`'` は `''` にエスケープ）
+pub fn powershell_set_location(dir: &Path) -> String {
+    format!(
+        "Set-Location -LiteralPath '{}'",
+        dir.to_string_lossy().replace('\'', "''")
+    )
 }
 
 pub fn launch_external_tool(tool: &ExternalTool, current_dir: &Path) -> Result<(), String> {
@@ -84,6 +97,14 @@ pub fn launch_external_tool(tool: &ExternalTool, current_dir: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_set_location_escapes_quotes() {
+        assert_eq!(
+            powershell_set_location(Path::new(r"\\srv\share\it's")),
+            r"Set-Location -LiteralPath '\\srv\share\it''s'"
+        );
+    }
 
     #[test]
     fn expand_args_replaces_path_placeholder() {

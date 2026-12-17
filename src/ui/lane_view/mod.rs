@@ -420,7 +420,8 @@ pub fn show_central_lanes(
                                                                     &col_resp,
                                                                     ctx,
                                                                     column,
-                                                                    app.clipboard.is_some(),
+                                                                    app.clipboard.is_some()
+                                                                        || crate::drag_handler::clipboard_has_files(),
                                                                     actions,
                                                                 );
 

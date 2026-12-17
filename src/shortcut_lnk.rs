@@ -35,7 +35,8 @@ pub fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
             .Load(PCWSTR(wide_path.as_ptr()), STGM(0))
             .ok()?;
 
-        let mut target_buf = [0u16; 1024];
+        // 長いパス（MAX_PATH 超）でも切れないよう十分な長さを確保する
+        let mut target_buf = vec![0u16; 32_768];
         shell_link
             .GetPath(
                 &mut target_buf,

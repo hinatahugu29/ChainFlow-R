@@ -3,6 +3,10 @@ use std::cell::Cell;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+};
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
@@ -12,43 +16,72 @@ use std::os::windows::ffi::OsStrExt;
 // implement マクロが内部で windows_core を参照するため、エイリアスを設定
 extern crate windows_core;
 
+const CF_HDROP_ID: u16 = 15;
+
+/// エクスプローラーがコピー／切り取りを区別するために使うクリップボード形式（DWORD の DROPEFFECT）
+fn preferred_drop_effect_format() -> u16 {
+    unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16 }
+}
+
+/// HGLOBAL を確保してバイト列を書き込む（未使用領域は 0 で初期化する）
+unsafe fn alloc_hglobal(bytes: &[u8], total_size: usize) -> Result<HGLOBAL> {
+    let h_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size)?;
+    let ptr = GlobalLock(h_mem) as *mut u8;
+    if ptr.is_null() {
+        let _ = GlobalFree(h_mem);
+        return Err(Error::from(E_OUTOFMEMORY));
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len().min(total_size));
+    let _ = GlobalUnlock(h_mem);
+    Ok(h_mem)
+}
+
 #[implement(IDataObject)]
 struct DataObject {
     paths: Vec<PathBuf>,
+    /// `Preferred DropEffect` として渡す値（コピー = DROPEFFECT_COPY、切り取り = DROPEFFECT_MOVE）
+    drop_effect: u32,
+}
+
+impl DataObject {
+    fn supports(format_etc: &FORMATETC) -> bool {
+        (format_etc.tymed & TYMED_HGLOBAL.0 as u32) != 0
+            && (format_etc.cfFormat == CF_HDROP_ID
+                || format_etc.cfFormat == preferred_drop_effect_format())
+    }
 }
 
 impl IDataObject_Impl for DataObject {
     fn GetData(&self, pformatetc: *const FORMATETC) -> Result<STGMEDIUM> {
         unsafe {
             let format_etc = &*pformatetc;
-            // CF_HDROP (15) を要求されているかチェック
-            if format_etc.cfFormat != 15 || (format_etc.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
+            if !Self::supports(format_etc) {
                 return Err(Error::from(DV_E_FORMATETC));
             }
 
-            // DROPFILES 構造体とパスデータの構築
-            let mut buffer: Vec<u16> = Vec::new();
-            for path in &self.paths {
-                buffer.extend(path.as_os_str().encode_wide());
-                buffer.push(0);
-            }
-            buffer.push(0); // ダブルヌル終端
-
-            let size = std::mem::size_of::<DROPFILES>() + buffer.len() * 2;
-            let h_mem = GlobalAlloc(GMEM_MOVEABLE, size)?;
-            let ptr = GlobalLock(h_mem) as *mut DROPFILES;
-            
-            if ptr.is_null() {
-                let _ = GlobalFree(h_mem);
-                return Err(Error::from(E_OUTOFMEMORY));
-            }
-
-            (*ptr).pFiles = std::mem::size_of::<DROPFILES>() as u32;
-            (*ptr).fWide = BOOL::from(true);
-            let data_ptr = (ptr as *mut u8).add(std::mem::size_of::<DROPFILES>()) as *mut u16;
-            std::ptr::copy_nonoverlapping(buffer.as_ptr(), data_ptr, buffer.len());
-            
-            let _ = GlobalUnlock(h_mem);
+            let h_mem = if format_etc.cfFormat == CF_HDROP_ID {
+                // DROPFILES 構造体（pt / fNC は 0）＋ ダブルヌル終端のワイド文字パス列
+                let header = DROPFILES {
+                    pFiles: std::mem::size_of::<DROPFILES>() as u32,
+                    pt: POINT::default(),
+                    fNC: BOOL::from(false),
+                    fWide: BOOL::from(true),
+                };
+                let mut bytes: Vec<u8> = std::slice::from_raw_parts(
+                    (&header as *const DROPFILES).cast::<u8>(),
+                    std::mem::size_of::<DROPFILES>(),
+                )
+                .to_vec();
+                for path in &self.paths {
+                    for u in path.as_os_str().encode_wide().chain(std::iter::once(0)) {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                }
+                bytes.extend_from_slice(&0u16.to_le_bytes());
+                alloc_hglobal(&bytes, bytes.len())?
+            } else {
+                alloc_hglobal(&self.drop_effect.to_le_bytes(), 4)?
+            };
 
             let medium = STGMEDIUM {
                 tymed: TYMED_HGLOBAL.0 as u32,
@@ -67,7 +100,7 @@ impl IDataObject_Impl for DataObject {
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
         unsafe {
             let format_etc = &*pformatetc;
-            if format_etc.cfFormat == 15 && (format_etc.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+            if Self::supports(format_etc) {
                 S_OK
             } else {
                 DV_E_FORMATETC
@@ -115,19 +148,22 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
         unsafe {
             if celt == 0 || rgelt.is_null() { return E_INVALIDARG; }
             
-            let mut fetched = 0;
-            let current = self.index.get();
-            
-            if current == 0 && celt > 0 {
-                *rgelt = FORMATETC {
-                    cfFormat: 15, // CF_HDROP
+            let formats = [CF_HDROP_ID, preferred_drop_effect_format()];
+            let mut fetched = 0u32;
+            while fetched < celt {
+                let current = self.index.get() as usize;
+                let Some(&cf) = formats.get(current) else {
+                    break;
+                };
+                *rgelt.add(fetched as usize) = FORMATETC {
+                    cfFormat: cf,
                     ptd: std::ptr::null_mut(),
                     dwAspect: DVASPECT_CONTENT.0,
                     lindex: -1,
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };
-                fetched = 1;
-                self.index.set(1);
+                fetched += 1;
+                self.index.set(current as u32 + 1);
             }
 
             if !pceltfetched.is_null() {
@@ -141,7 +177,7 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
     fn Skip(&self, celt: u32) -> Result<()> {
         let new_index = self.index.get() + celt;
         self.index.set(new_index);
-        if new_index <= 1 { Ok(()) } else { Err(Error::from(S_FALSE)) }
+        if new_index <= 2 { Ok(()) } else { Err(Error::from(S_FALSE)) }
     }
 
     fn Reset(&self) -> Result<()> {
@@ -183,7 +219,11 @@ pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
     // OLEを初期化（DnDに必須）
     let _ = unsafe { OleInitialize(None) };
 
-    let data_object: IDataObject = DataObject { paths }.into();
+    let data_object: IDataObject = DataObject {
+        paths,
+        drop_effect: DROPEFFECT_COPY.0,
+    }
+    .into();
     let drop_source: IDropSource = DropSource.into();
     let allowed = if allow_move {
         DROPEFFECT_COPY | DROPEFFECT_MOVE
@@ -204,15 +244,129 @@ pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
 
 /// 指定したパス群をクリップボードにコピー（CF_HDROP）する
 pub fn copy_to_clipboard(paths: Vec<PathBuf>) {
+    set_clipboard_files(paths, false);
+}
+
+/// パス群を OS のクリップボードへ載せる。`is_cut` のときはエクスプローラーにも「切り取り」として伝わる
+pub fn set_clipboard_files(paths: Vec<PathBuf>, is_cut: bool) {
     if paths.is_empty() { return; }
 
     // OLEを初期化
     let _ = unsafe { OleInitialize(None) };
 
-    let data_object: IDataObject = DataObject { paths }.into();
+    let drop_effect = if is_cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+    let data_object: IDataObject = DataObject { paths, drop_effect }.into();
 
     unsafe {
         let _ = OleSetClipboard(&data_object);
         let _ = OleFlushClipboard();
+    }
+}
+
+/// OS のクリップボードを開く（他アプリが一瞬掴んでいることがあるので数回リトライする）
+fn open_clipboard_with_retry() -> bool {
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// OS のクリップボードにあるファイル一覧を読む（エクスプローラー等でコピー／切り取りしたもの）。
+/// - `Err(())`: クリップボードを開けなかった
+/// - `Ok(None)`: ファイル以外（テキスト等）が入っている、または空
+/// - `Ok(Some((paths, is_cut)))`: ファイル一覧と、切り取りかどうか
+#[allow(clippy::result_unit_err)]
+pub fn read_clipboard_files() -> std::result::Result<Option<(Vec<PathBuf>, bool)>, ()> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    if !open_clipboard_with_retry() {
+        return Err(());
+    }
+    let result = unsafe {
+        let mut paths = Vec::new();
+        if let Ok(h) = GetClipboardData(CF_HDROP_ID as u32) {
+            let hdrop = HDROP(h.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                let written = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                if written > 0 {
+                    paths.push(PathBuf::from(OsString::from_wide(&buf[..written])));
+                }
+            }
+        }
+        let is_cut = GetClipboardData(preferred_drop_effect_format() as u32)
+            .ok()
+            .and_then(|h| {
+                let hg = HGLOBAL(h.0 as *mut core::ffi::c_void);
+                let ptr = GlobalLock(hg) as *const u32;
+                if ptr.is_null() {
+                    return None;
+                }
+                let v = std::ptr::read_unaligned(ptr);
+                let _ = GlobalUnlock(hg);
+                Some(v)
+            })
+            .is_some_and(|v| v & DROPEFFECT_MOVE.0 != 0);
+        if paths.is_empty() {
+            None
+        } else {
+            Some((paths, is_cut))
+        }
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    Ok(result)
+}
+
+/// OS のクリップボードにファイル一覧が入っているか（クリップボードを開かずに判定できる軽い呼び出し）
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP_ID as u32).is_ok() }
+}
+
+/// クリップボードの内容が変わるたびに増える番号（他アプリで別の物をコピーしたかの判定用）
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// 切り取り→貼り付けが完了した後にクリップボードを空にする（エクスプローラーと同じ挙動）
+pub fn clear_clipboard() {
+    if open_clipboard_with_retry() {
+        unsafe {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 実際の OS クリップボードを書き換えるため既定では実行しない。
+    /// 確認するときは `cargo test -- --ignored clipboard_roundtrip` で実行する。
+    #[test]
+    #[ignore]
+    fn clipboard_roundtrip_preserves_paths_and_cut_flag() {
+        let paths = vec![PathBuf::from(r"C:\Windows\notepad.exe"), PathBuf::from(r"C:\Windows\win.ini")];
+
+        set_clipboard_files(paths.clone(), true);
+        assert!(clipboard_has_files());
+        let (read, is_cut) = read_clipboard_files().unwrap().unwrap();
+        assert_eq!(read, paths);
+        assert!(is_cut);
+
+        set_clipboard_files(paths.clone(), false);
+        let (_, is_cut) = read_clipboard_files().unwrap().unwrap();
+        assert!(!is_cut);
+
+        clear_clipboard();
+        assert!(!clipboard_has_files());
     }
 }
