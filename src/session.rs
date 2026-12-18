@@ -151,6 +151,75 @@ pub fn collect_drives() -> Vec<PathBuf> {
     drives_from_mask(logical_drive_mask())
 }
 
+pub fn tab_to_session(t: &Tab) -> TabSession {
+    TabSession {
+        name: t.name.clone(),
+        scroll_offset: t.scroll_offset,
+        last_active_lane_idx: t.last_active_lane_idx,
+        bucket: t.bucket.clone(),
+        lanes: t
+            .lanes
+            .iter()
+            .map(|l| LaneSession {
+                path_input: l.root_path().to_string_lossy().to_string(),
+                height: l.height,
+                columns: l
+                    .columns
+                    .iter()
+                    .map(|c| ColumnSession {
+                        section_paths: c.sections.iter().map(|s| s.path.clone()).collect(),
+                        width: c.width,
+                        is_manual_width: c.is_manual_width,
+                        sort_mode: c.sort_mode,
+                        sort_desc: c.sort_desc,
+                        filter_mode: c.filter_mode,
+                        view_mode: c.view_mode,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+pub fn restore_single_tab(ts: TabSession, next_lane_id: &mut usize) -> Option<Tab> {
+    let mut lanes = Vec::new();
+    for ls in ts.lanes {
+        let mut lane = Lane::new(*next_lane_id, PathBuf::from(&ls.path_input));
+        *next_lane_id += 1;
+        lane.height = ls.height;
+        for cs in ls.columns {
+            let mut col = Column::new(cs.section_paths.into_iter().map(Section::new).collect());
+            col.width = cs.width;
+            col.is_manual_width = cs.is_manual_width;
+            col.sort_mode = cs.sort_mode;
+            col.sort_desc = cs.sort_desc;
+            col.filter_mode = cs.filter_mode;
+            col.view_mode = cs.view_mode;
+            lane.columns.push(col);
+            lane.selected_paths.push(HashSet::new());
+        }
+        if lane.columns.is_empty() {
+            lane.columns
+                .push(Column::new(vec![Section::new(PathBuf::from(&ls.path_input))]));
+            lane.selected_paths.push(HashSet::new());
+        }
+        lanes.push(lane);
+    }
+    if lanes.is_empty() {
+        return None;
+    }
+    let last_active = ts.last_active_lane_idx.min(lanes.len() - 1);
+    Some(Tab {
+        name: ts.name,
+        lanes,
+        scroll_offset: ts.scroll_offset,
+        content_height: 0.0,
+        viewport_height: 0.0,
+        last_active_lane_idx: last_active,
+        bucket: ts.bucket,
+    })
+}
+
 pub fn build_app_session(
     tabs: &[Tab],
     active_tab_idx: usize,
@@ -161,36 +230,7 @@ pub fn build_app_session(
         active_tab_idx,
         recent_paths: recent_paths.to_vec(),
         show_preview,
-        tabs: tabs
-            .iter()
-            .map(|t| TabSession {
-                name: t.name.clone(),
-                scroll_offset: t.scroll_offset,
-                last_active_lane_idx: t.last_active_lane_idx,
-                bucket: t.bucket.clone(),
-                lanes: t
-                    .lanes
-                    .iter()
-                    .map(|l| LaneSession {
-                        path_input: l.root_path().to_string_lossy().to_string(),
-                        height: l.height,
-                        columns: l
-                            .columns
-                            .iter()
-                            .map(|c| ColumnSession {
-                                section_paths: c.sections.iter().map(|s| s.path.clone()).collect(),
-                                width: c.width,
-                                is_manual_width: c.is_manual_width,
-                                sort_mode: c.sort_mode,
-                                sort_desc: c.sort_desc,
-                                filter_mode: c.filter_mode,
-                                view_mode: c.view_mode,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            })
-            .collect(),
+        tabs: tabs.iter().map(tab_to_session).collect(),
     }
 }
 
@@ -204,40 +244,8 @@ pub fn restore_tabs_from_session(
     let mut tabs = Vec::new();
 
     for ts in session.tabs {
-        let mut lanes = Vec::new();
-        for ls in ts.lanes {
-            let mut lane = Lane::new(next_lane_id, PathBuf::from(&ls.path_input));
-            next_lane_id += 1;
-            lane.height = ls.height;
-            for cs in ls.columns {
-                let mut col = Column::new(cs.section_paths.into_iter().map(Section::new).collect());
-                col.width = cs.width;
-                col.is_manual_width = cs.is_manual_width;
-                col.sort_mode = cs.sort_mode;
-                col.sort_desc = cs.sort_desc;
-                col.filter_mode = cs.filter_mode;
-                col.view_mode = cs.view_mode;
-                lane.columns.push(col);
-                lane.selected_paths.push(HashSet::new());
-            }
-            if lane.columns.is_empty() {
-                lane.columns
-                    .push(Column::new(vec![Section::new(PathBuf::from(&ls.path_input))]));
-                lane.selected_paths.push(HashSet::new());
-            }
-            lanes.push(lane);
-        }
-        if !lanes.is_empty() {
-            let last_active = ts.last_active_lane_idx.min(lanes.len() - 1);
-            tabs.push(Tab {
-                name: ts.name,
-                lanes,
-                scroll_offset: ts.scroll_offset,
-                content_height: 0.0,
-                viewport_height: 0.0,
-                last_active_lane_idx: last_active,
-                bucket: ts.bucket,
-            });
+        if let Some(tab) = restore_single_tab(ts, &mut next_lane_id) {
+            tabs.push(tab);
         }
     }
 

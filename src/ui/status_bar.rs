@@ -139,6 +139,20 @@ pub fn show_status_bar(app: &FilerApp, ctx: &egui::Context) {
                             ClipboardAction::Move => format!("✂ 切り取り {}件", cb.paths.len()),
                         };
                         ui.label(egui::RichText::new(label).small().weak());
+                        ui.separator();
+                    }
+
+                    if let Some((msg, shown_at)) = &app.status_toast {
+                        let ttl = std::time::Duration::from_secs(3);
+                        let elapsed = shown_at.elapsed();
+                        if elapsed < ttl {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(120, 220, 150)),
+                            );
+                            ctx.request_repaint_after(ttl - elapsed);
+                        }
                     }
                 });
             });

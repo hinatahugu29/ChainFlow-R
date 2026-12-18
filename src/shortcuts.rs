@@ -247,6 +247,7 @@ pub fn handle_global_shortcuts(
     }
     if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
         app.save_session_now();
+        app.show_toast("💾 セッションを保存しました");
     }
     if ctx.input(|i| i.key_pressed(egui::Key::R) && i.modifiers.ctrl && i.modifiers.shift) {
         for tab in &mut app.tabs {
@@ -308,7 +309,9 @@ pub fn handle_global_shortcuts(
         app.next_tab();
         return;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl) {
+    if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl && i.modifiers.shift) {
+        app.reopen_closed_tab();
+    } else if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl) {
         app.add_tab(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\")));
     }
     if ctx.input(|i| i.key_pressed(egui::Key::W) && i.modifiers.ctrl) {
@@ -403,8 +406,10 @@ pub fn handle_global_shortcuts(
                         }
                     }
                     if !paths.is_empty() {
+                        let count = paths.len();
                         let text = format_paths_for_copy(&paths, PathCopyKind::Full);
                         ctx.copy_text(text);
+                        app.show_toast(format!("📝 {} 件のパスをコピーしました", count));
                     }
                 }
                 ClipboardShortcut::CopyFiles => {

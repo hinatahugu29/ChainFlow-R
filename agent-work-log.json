@@ -676,5 +676,30 @@
     "uploaded_images": [],
     "notes": "Step 1 完了・コミット済み。次は Step 2（起動引数・閉じたタブ復元・トースト通知）。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-18T22:43:00+09:00",
+    "user_request_summary": "Step 2としてfiler.exeの起動引数対応、閉じたタブの復元（Ctrl+Shift+T）、およびステータスバーの一時トースト通知を実装・テスト・コミット。",
+    "task_summary": "Step 2: CLI起動引数・閉じたタブ復元(Ctrl+Shift+T)・ステータスバートースト通知",
+    "ai_interpretation": "つまり、エクスプローラーの送る等から任意フォルダを直接開けるようにし、うっかり閉じたタブを1発で戻せる安心感と、コピー・パスコピー・Undo等の完了フィードバックをステータスバーへ追加したいということですね。",
+    "status": "completed",
+    "duration_minutes": 3,
+    "files_changed": [
+      "src/bin/filer.rs",
+      "src/session.rs",
+      "src/app.rs",
+      "src/shortcuts.rs",
+      "src/ui/status_bar.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "filer.exe <パス> の起動引数を受け取り、対象フォルダ（ファイル時は親フォルダ）を新規タブで開く FilerApp::new_with_initial_path を実装",
+      "session::tab_to_session / restore_single_tab を抽出し、FilerApp::closed_tabs と Ctrl+Shift+T による閉じたタブ復元（最大10件）を実装",
+      "FilerApp::status_toast（3秒自動消去）とステータスバー表示を実装し、コピー・切り取り・パスコピー・Undo・セッション保存・タブ復元時に通知",
+      "cargo clippy --all-targets -- -D warnings（警告0件）および cargo test --all-targets（71 passed）を確認"
+    ],
+    "uploaded_images": [],
+    "notes": "Step 2 完了・コミット済み。次は Step 3（大量貼り付け時の事前衝突チェック非同期化）。",
+    "artifacts": []
   }
 ]

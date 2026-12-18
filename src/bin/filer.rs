@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use chainflow_r::runtime::Runtime;
 use chainflow_r::app::FilerApp;
 use chainflow_r::win_chrome;
 
 fn main() -> eframe::Result<()> {
-    // Tokio ランタイムの初期化
+    let initial_path = std::env::args().nth(1).map(PathBuf::from);
     let rt = Runtime::new().expect("Failed to create worker runtime");
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -29,7 +30,7 @@ fn main() -> eframe::Result<()> {
             visuals.window_rounding = 8.0.into();
             cc.egui_ctx.set_visuals(visuals);
 
-            Box::new(FilerApp::new(cc, rt))
+            Box::new(FilerApp::new_with_initial_path(cc, rt, initial_path))
         }),
     )
 }

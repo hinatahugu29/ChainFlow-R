@@ -21,7 +21,7 @@ use crate::tools::{self, ExternalTool};
 use crate::types::{
     ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
     FileOpAction, FileTheme, PaletteMode, PendingTransfer, PermanentDeletePrompt,
-    QuickAccessConfig, QuickAccessItem,
+    QuickAccessConfig, QuickAccessItem, TabSession,
 };
 use crate::ui;
 use crate::undo::{self, UndoStack};
@@ -80,6 +80,10 @@ pub struct FilerApp {
     pub next_op_id: u64,
     pub confirm_close_during_op: bool,
     pub allow_close_during_op: bool,
+    /// 閉じたタブの復元用履歴（Ctrl+Shift+T、最大 10 件）
+    pub closed_tabs: Vec<TabSession>,
+    /// ステータスバーの一時トースト通知（メッセージ, 表示開始時刻）
+    pub status_toast: Option<(String, Instant)>,
 
     // コマンドパレット
     pub palette_open: bool,
@@ -110,6 +114,14 @@ pub struct FilerApp {
 
 impl FilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Runtime) -> Self {
+        Self::new_with_initial_path(cc, rt, None)
+    }
+
+    pub fn new_with_initial_path(
+        cc: &eframe::CreationContext<'_>,
+        rt: Runtime,
+        initial_path: Option<PathBuf>,
+    ) -> Self {
         ui::theme::setup_fonts(&cc.egui_ctx);
 
         let (tx, rx) = channel();
@@ -166,6 +178,8 @@ impl FilerApp {
             next_op_id: 1,
             confirm_close_during_op: false,
             allow_close_during_op: false,
+            closed_tabs: Vec::new(),
+            status_toast: None,
             palette_open: false,
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
@@ -185,7 +199,23 @@ impl FilerApp {
         };
 
         app.reload_all_sections();
+        if let Some(arg_path) = initial_path {
+            let target_dir = if arg_path.is_file() {
+                arg_path.parent().map(Path::to_path_buf)
+            } else if arg_path.is_dir() {
+                Some(arg_path)
+            } else {
+                None
+            };
+            if let Some(dir) = target_dir {
+                app.add_tab(dir);
+            }
+        }
         app
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
     }
 
     pub fn mark_session_dirty(&mut self) {
@@ -372,6 +402,7 @@ impl FilerApp {
     pub fn trigger_undo(&mut self) {
         if let Some(record) = self.undo_stack.pop() {
             undo::spawn_undo(&self.rt, self.tx.clone(), record);
+            self.show_toast("↩ 直前の操作を取り消しました");
         }
     }
 
@@ -430,7 +461,11 @@ impl FilerApp {
 
     pub fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() > 1 && idx < self.tabs.len() {
-            self.tabs.remove(idx);
+            let removed = self.tabs.remove(idx);
+            self.closed_tabs.push(session::tab_to_session(&removed));
+            if self.closed_tabs.len() > 10 {
+                self.closed_tabs.remove(0);
+            }
             if self.active_tab_idx >= self.tabs.len() {
                 self.active_tab_idx = self.tabs.len() - 1;
             } else if idx < self.active_tab_idx {
@@ -439,6 +474,32 @@ impl FilerApp {
             self.active_lane_idx = None;
             self.active_col_idx = None;
             self.mark_session_dirty();
+        }
+    }
+
+    pub fn reopen_closed_tab(&mut self) {
+        let Some(ts) = self.closed_tabs.pop() else {
+            return;
+        };
+        if let Some(tab) = session::restore_single_tab(ts, &mut self.next_lane_id) {
+            let mut loads = Vec::new();
+            for lane in &tab.lanes {
+                for col in &lane.columns {
+                    for sec in &col.sections {
+                        loads.push((lane.id, sec.path.clone()));
+                    }
+                }
+            }
+            let name = tab.name.clone();
+            self.tabs.push(tab);
+            self.active_tab_idx = self.tabs.len() - 1;
+            self.active_lane_idx = None;
+            self.active_col_idx = None;
+            for (lid, p) in loads {
+                self.load_directory_for_section(lid, p);
+            }
+            self.mark_session_dirty();
+            self.show_toast(format!("タブ「{}」を復元しました", name));
         }
     }
 
@@ -1050,14 +1111,17 @@ impl FilerApp {
     fn execute_file_op(&mut self, op: FileOpAction) {
         match op {
             FileOpAction::Copy(paths) => {
+                let count = paths.len();
                 drag_handler::copy_to_clipboard(paths.clone());
                 self.clipboard_seq = drag_handler::clipboard_sequence();
                 self.clipboard = Some(Clipboard {
                     paths,
                     action: ClipboardAction::Copy,
                 });
+                self.show_toast(format!("📋 {} 件をコピーしました", count));
             }
             FileOpAction::Cut(paths) => {
+                let count = paths.len();
                 // エクスプローラーへ貼り付けた時も「移動」になるよう OS のクリップボードにも載せる
                 drag_handler::set_clipboard_files(paths.clone(), true);
                 self.clipboard_seq = drag_handler::clipboard_sequence();
@@ -1065,6 +1129,7 @@ impl FilerApp {
                     paths,
                     action: ClipboardAction::Move,
                 });
+                self.show_toast(format!("✂ {} 件を切り取りました", count));
             }
             FileOpAction::Paste(dest) => {
                 // OS のクリップボードを正とする（エクスプローラー等でコピー／切り取りしたファイルも貼り付けられる）。
