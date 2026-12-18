@@ -547,5 +547,27 @@
     "uploaded_images": [],
     "notes": "Step 1 完了・コミット済み。次は Step 2（多重ファイル操作ジョブ管理・ワーカープール上限）。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-18T22:26:00+09:00",
+    "user_request_summary": "Step 2として、多重ファイル操作の進捗・キャンセル・終了ガードのジョブリスト化と、Runtimeの固定サイズワーカープール化を実装・テスト・コミット。",
+    "task_summary": "Step 2: 固定ワーカープール導入と多重ファイル操作ジョブ管理（Vec<ActiveFileOp>）",
+    "ai_interpretation": "つまり、多数ペインの一斉更新時にOSスレッドが無制限に増えてSMBサーバーへ過負荷をかける問題と、複数ファイル操作を重ねた際に前の操作の進捗・中断・終了ガードが消える問題を解決したいということですね。",
+    "status": "completed",
+    "duration_minutes": 2,
+    "files_changed": [
+      "src/runtime.rs",
+      "src/app.rs",
+      "src/ui/dialogs.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "src/runtime.rs を標準スレッドによる固定サイズワーカープール（4〜8スレッド）へ刷新し、単体テストを追加",
+      "FilerApp::active_file_op を Vec<ActiveFileOp> へ拡張し、複数ジョブの同時進捗表示・個別中断・全ジョブ完了までの終了ガードに対応",
+      "cargo clippy --all-targets -- -D warnings（警告0件）および cargo test --all-targets（70 passed）を確認"
+    ],
+    "uploaded_images": [],
+    "notes": "Step 2 完了・コミット済み。次は Step 3（パレット対象記憶・↑↓スクロール追従・タブ操作）。",
+    "artifacts": []
   }
 ]

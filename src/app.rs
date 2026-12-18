@@ -76,7 +76,7 @@ pub struct FilerApp {
     pub pending_transfer: Option<PendingTransfer>,
     pub confirm_permanent_delete: Option<PermanentDeletePrompt>,
     pub undo_stack: UndoStack,
-    pub active_file_op: Option<ActiveFileOp>,
+    pub active_file_ops: Vec<ActiveFileOp>,
     pub next_op_id: u64,
     pub confirm_close_during_op: bool,
     pub allow_close_during_op: bool,
@@ -158,7 +158,7 @@ impl FilerApp {
             pending_transfer: None,
             confirm_permanent_delete: None,
             undo_stack: UndoStack::default(),
-            active_file_op: None,
+            active_file_ops: Vec::new(),
             next_op_id: 1,
             confirm_close_during_op: false,
             allow_close_during_op: false,
@@ -836,12 +836,10 @@ impl FilerApp {
                     total,
                     current_item,
                 } => {
-                    if let Some(op) = &mut self.active_file_op {
-                        if op.id == op_id {
-                            op.completed = completed;
-                            op.total = total;
-                            op.current_item = current_item;
-                        }
+                    if let Some(op) = self.active_file_ops.iter_mut().find(|o| o.id == op_id) {
+                        op.completed = completed;
+                        op.total = total;
+                        op.current_item = current_item;
                     }
                 }
                 AppMessage::FileOperationFinished {
@@ -853,9 +851,7 @@ impl FilerApp {
                     undo_record,
                 } => {
                     if let Some(finished_id) = op_id {
-                        if self.active_file_op.as_ref().is_some_and(|o| o.id == finished_id) {
-                            self.active_file_op = None;
-                        }
+                        self.active_file_ops.retain(|o| o.id != finished_id);
                     }
                     // 作り直し・Undo復元されたパスの伏せ札を解除
                     for p in &restored_paths {
@@ -1017,7 +1013,7 @@ impl FilerApp {
                 }
                 .to_string();
                 let total = pairs.len();
-                self.active_file_op = Some(ActiveFileOp {
+                self.active_file_ops.push(ActiveFileOp {
                     id: op_id,
                     label,
                     completed: 0,
@@ -1130,7 +1126,7 @@ impl FilerApp {
                     self.next_op_id += 1;
                     let cancel_flag = Arc::new(AtomicBool::new(false));
                     let total = targets.len();
-                    self.active_file_op = Some(ActiveFileOp {
+                    self.active_file_ops.push(ActiveFileOp {
                         id: op_id,
                         label: "PDF に変換中...".to_string(),
                         completed: 0,
@@ -1153,7 +1149,7 @@ impl FilerApp {
                     self.next_op_id += 1;
                     let cancel_flag = Arc::new(AtomicBool::new(false));
                     let total = paths.len();
-                    self.active_file_op = Some(ActiveFileOp {
+                    self.active_file_ops.push(ActiveFileOp {
                         id: op_id,
                         label: "ZIP に圧縮中...".to_string(),
                         completed: 0,
@@ -1177,7 +1173,7 @@ impl FilerApp {
                     self.next_op_id += 1;
                     let cancel_flag = Arc::new(AtomicBool::new(false));
                     let total = targets.len();
-                    self.active_file_op = Some(ActiveFileOp {
+                    self.active_file_ops.push(ActiveFileOp {
                         id: op_id,
                         label: "ZIP を展開中...".to_string(),
                         completed: 0,
@@ -1226,7 +1222,7 @@ impl eframe::App for FilerApp {
         }
         // ファイル操作実行中の終了ガード
         if ctx.input(|i| i.viewport().close_requested())
-            && self.active_file_op.is_some()
+            && !self.active_file_ops.is_empty()
             && !self.allow_close_during_op
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

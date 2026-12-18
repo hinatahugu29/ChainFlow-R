@@ -190,41 +190,54 @@ fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
 }
 
 fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
-    let Some(op) = &app.active_file_op else {
+    if app.active_file_ops.is_empty() {
         return;
-    };
+    }
 
-    let ratio = if op.total > 0 {
-        (op.completed as f32 / op.total as f32).clamp(0.0, 1.0)
+    let title = if app.active_file_ops.len() == 1 {
+        format!("⏳ {}", app.active_file_ops[0].label)
     } else {
-        0.0
+        format!("⏳ 実行中の操作 ({} 件)", app.active_file_ops.len())
     };
-    let mut cancel_clicked = false;
+    let mut cancel_ids: Vec<u64> = Vec::new();
 
-    egui::Window::new(format!("⏳ {}", op.label))
+    egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -32.0))
-        .default_width(340.0)
+        .default_width(360.0)
         .show(ctx, |ui| {
-            ui.add(
-                egui::ProgressBar::new(ratio)
-                    .text(format!("{} / {}", op.completed, op.total))
-                    .animate(true),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.weak(&op.current_item);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("中断").clicked() {
-                        cancel_clicked = true;
-                    }
+            for (idx, op) in app.active_file_ops.iter().enumerate() {
+                if idx > 0 {
+                    ui.separator();
+                }
+                if app.active_file_ops.len() > 1 {
+                    ui.label(egui::RichText::new(&op.label).small().strong());
+                }
+                let ratio = if op.total > 0 {
+                    (op.completed as f32 / op.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(ratio)
+                        .text(format!("{} / {}", op.completed, op.total))
+                        .animate(true),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.weak(&op.current_item);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("中断").clicked() {
+                            cancel_ids.push(op.id);
+                        }
+                    });
                 });
-            });
+            }
         });
 
-    if cancel_clicked {
-        if let Some(active) = &app.active_file_op {
+    for id in cancel_ids {
+        if let Some(active) = app.active_file_ops.iter().find(|o| o.id == id) {
             active.cancel_flag.store(true, Ordering::Relaxed);
         }
     }
@@ -265,7 +278,7 @@ fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {
         });
 
     if abort_and_close {
-        if let Some(op) = &app.active_file_op {
+        for op in &app.active_file_ops {
             op.cancel_flag.store(true, Ordering::Relaxed);
         }
         app.confirm_close_during_op = false;
