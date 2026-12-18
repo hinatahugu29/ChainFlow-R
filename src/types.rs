@@ -39,16 +39,59 @@ pub struct FileTheme {
 
 impl Default for FileTheme {
     fn default() -> Self {
+        let pairs: &[(&[&str], &str)] = &[
+            // PDF
+            (&["pdf"], "#EE6B6E"),
+            // Excel（マクロ付きも含めて統一）
+            (&["xlsx", "xlsm", "xls", "xlsb", "ods"], "#63C784"),
+            // 表データ
+            (&["csv", "tsv"], "#5FD3B3"),
+            // Word・文書
+            (&["docx", "doc", "rtf", "odt"], "#6FA8F5"),
+            // PowerPoint
+            (&["pptx", "ppt", "odp"], "#F09B65"),
+            // Markdown / テキスト・ログ
+            (&["md"], "#6BD8E6"),
+            (&["txt", "log"], "#A8B0BC"),
+            // 画像（完成品 / 編集元・作図）
+            (
+                &[
+                    "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "avif", "ico", "svg",
+                ],
+                "#D98DF2",
+            ),
+            (&["xcf", "psd", "ai", "drawio"], "#B197F5"),
+            // Web・URL
+            (&["html", "htm", "url"], "#E68A6E"),
+            (&["css", "scss"], "#7AB8F5"),
+            // 設定・構造化データ / DB
+            (&["json", "yaml", "yml", "toml", "xml", "ini", "cfg"], "#E5C585"),
+            (&["db", "sqlite", "sql"], "#56B8B2"),
+            // 自動化スクリプト
+            (&["ahk", "bat", "cmd", "ps1", "vbs", "sh"], "#EED070"),
+            // プログラミング言語
+            (&["py"], "#76B5EC"),
+            (&["rs"], "#E28E64"),
+            (&["js"], "#E8D474"),
+            (&["ts"], "#68B2DF"),
+            (&["c", "cpp", "h", "hpp"], "#8CB0DB"),
+            // アーカイブ
+            (&["zip", "7z", "rar", "tar", "gz", "bz2", "xz"], "#C9AE7A"),
+            // 実行・インストーラ / ショートカット / システム・バイナリ
+            (&["exe", "msi"], "#E06582"),
+            (&["lnk"], "#8AD4F5"),
+            (&["dll", "sys", "bin", "dat", "pdb", "lock"], "#737C8C"),
+            // 動画 / 音声
+            (&["mp4", "mov", "mkv", "avi", "webm"], "#EE8AA6"),
+            (&["mp3", "wav", "flac", "m4a", "ogg"], "#7CE0B8"),
+        ];
+
         let mut extension_colors = HashMap::new();
-        extension_colors.insert("rs".to_string(), "#de6733".to_string());
-        extension_colors.insert("toml".to_string(), "#9c4221".to_string());
-        extension_colors.insert("py".to_string(), "#3572A5".to_string());
-        extension_colors.insert("js".to_string(), "#f1e05a".to_string());
-        extension_colors.insert("ts".to_string(), "#2b7489".to_string());
-        extension_colors.insert("html".to_string(), "#e34c26".to_string());
-        extension_colors.insert("css".to_string(), "#563d7c".to_string());
-        extension_colors.insert("json".to_string(), "#29b6f6".to_string());
-        extension_colors.insert("md".to_string(), "#083fa1".to_string());
+        for (exts, color) in pairs {
+            for ext in *exts {
+                extension_colors.insert((*ext).to_string(), (*color).to_string());
+            }
+        }
         FileTheme { extension_colors }
     }
 }
