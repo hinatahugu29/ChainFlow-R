@@ -8,6 +8,10 @@ use std::sync::Arc;
 use crate::drag_handler;
 use crate::search::engine::{filter_snapshot, spawn_snapshot_worker};
 use crate::search::types::{SearchEntry, SearchMessage, SearchTab};
+use crate::shortcuts::{format_paths_for_copy, PathCopyKind};
+use crate::ui::lane_view::compute_row_scroll_offset;
+
+type FilterResultMsg = (usize, u64, String, Vec<Arc<SearchEntry>>);
 
 pub struct SearchApp {
     tabs: Vec<SearchTab>,
@@ -15,8 +19,11 @@ pub struct SearchApp {
     next_tab_id: usize,
     rx: Receiver<SearchMessage>,
     tx: Sender<SearchMessage>,
-    filter_tx: Sender<(usize, String, Vec<Arc<SearchEntry>>)>,
-    filter_rx: Receiver<(usize, String, Vec<Arc<SearchEntry>>)>,
+    filter_tx: Sender<FilterResultMsg>,
+    filter_rx: Receiver<FilterResultMsg>,
+    filter_gen: u64,
+    focus_search_input: bool,
+    scroll_to_row: Option<usize>,
 }
 
 impl SearchApp {
@@ -42,6 +49,9 @@ impl SearchApp {
             rx,
             filter_tx: ftx,
             filter_rx: frx,
+            filter_gen: 0,
+            focus_search_input: true,
+            scroll_to_row: None,
         }
     }
 
@@ -53,6 +63,7 @@ impl SearchApp {
             let cancel = new_tab.cancel.clone();
             self.tabs.push(new_tab);
             self.active_tab_idx = self.tabs.len() - 1;
+            self.focus_search_input = true;
             spawn_snapshot_worker(tab_id, path, self.tx.clone(), cancel, None);
         }
     }
@@ -117,7 +128,10 @@ impl SearchApp {
             }
         }
 
-        while let Ok((tab_id, query, results)) = self.filter_rx.try_recv() {
+        while let Ok((tab_id, gen, query, results)) = self.filter_rx.try_recv() {
+            if gen < self.filter_gen {
+                continue;
+            }
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                 if tab.query == query {
                     tab.filtered_results = results;
@@ -129,43 +143,77 @@ impl SearchApp {
     }
 
     fn request_filter(
-        &self,
+        &mut self,
         tab_id: usize,
         query: String,
         snapshot: Arc<Vec<Arc<SearchEntry>>>,
         ctx: egui::Context,
     ) {
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        let gen = self.filter_gen;
         let tx = self.filter_tx.clone();
         std::thread::spawn(move || {
             let filtered = filter_snapshot(&snapshot, &query);
-            let _ = tx.send((tab_id, query, filtered));
+            let _ = tx.send((tab_id, gen, query, filtered));
             ctx.request_repaint();
         });
     }
 
-    fn copy_selected(&self) {
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            let paths: Vec<PathBuf> = tab
-                .selected_indices
-                .iter()
-                .filter_map(|&idx| tab.filtered_results.get(idx))
-                .map(|e| e.path.clone())
-                .collect();
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            return Vec::new();
+        };
+        let mut indices: Vec<usize> = tab.selected_indices.iter().copied().collect();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .filter_map(|idx| tab.filtered_results.get(idx))
+            .map(|e| e.path.clone())
+            .collect()
+    }
 
-            if !paths.is_empty() {
-                drag_handler::copy_to_clipboard(paths);
-            }
+    fn copy_selected(&self) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            drag_handler::copy_to_clipboard(paths);
+        }
+    }
+
+    fn copy_selected_paths_text(&self, ctx: &egui::Context) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            ctx.copy_text(format_paths_for_copy(&paths, PathCopyKind::Full));
         }
     }
 
     fn open_selected(&self) {
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            for &idx in &tab.selected_indices {
-                if let Some(entry) = tab.filtered_results.get(idx) {
-                    let _ = crate::file_ops::open_path(&entry.path);
+        for path in self.selected_paths() {
+            let _ = crate::file_ops::open_path(&path);
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
+            return;
+        };
+        let len = tab.filtered_results.len();
+        if len == 0 {
+            return;
+        }
+        let next = match tab.last_selected.filter(|&i| i < len) {
+            Some(cur) => (cur as isize + delta).clamp(0, (len - 1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
                 }
             }
-        }
+        };
+        tab.selected_indices.clear();
+        tab.selected_indices.insert(next);
+        tab.last_selected = Some(next);
+        self.scroll_to_row = Some(next);
     }
 }
 
@@ -190,15 +238,41 @@ impl eframe::App for SearchApp {
         }) {
             self.close_tab(self.active_tab_idx);
         }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ))
+        }) {
+            self.focus_search_input = true;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
             self.rescan_tab(self.active_tab_idx, ctx);
         }
 
+        // 上下矢印キーは検索入力中でもそのまま候補選択に使えるようにする
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            self.move_selection(1);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            self.move_selection(-1);
+        }
+
         // 検索ボックス入力中はコピーや Enter 実行を奪わない
         if !ctx.wants_keyboard_input() {
-            // egui-winit 0.27 では Ctrl+C はキー入力ではなく Copy イベントとして届く
-            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-                self.copy_selected();
+            // egui-winit 0.27 では Ctrl+C / Ctrl+Shift+C は Copy イベントとして届く
+            let (has_copy, shift_down) = ctx.input(|i| {
+                (
+                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                    i.modifiers.shift,
+                )
+            });
+            if has_copy {
+                if shift_down {
+                    self.copy_selected_paths_text(ctx);
+                } else {
+                    self.copy_selected();
+                }
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 self.open_selected();
@@ -240,7 +314,14 @@ impl eframe::App for SearchApp {
                 // Search Input
                 ui.horizontal(|ui| {
                     ui.label("🔍");
-                    let resp = ui.text_edit_singleline(&mut tab.query);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut tab.query)
+                            .desired_width(ui.available_width()),
+                    );
+                    if self.focus_search_input {
+                        resp.request_focus();
+                        self.focus_search_input = false;
+                    }
                     if resp.changed() {
                         filter_req = Some((tab_id, tab.query.clone(), tab.snapshot.clone()));
                     }
@@ -271,124 +352,148 @@ impl eframe::App for SearchApp {
 
                 ui.separator();
 
-                // Results List（仮想スクロール対応）
+                // Results List（仮想スクロール＋キーボード追従対応）
                 let row_height = 20.0;
                 let total_rows = tab.filtered_results.len();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                        ui.set_width(ui.available_width());
+                let scroll_id_src = ("search_results", tab_id);
+                let mut scroll_area = egui::ScrollArea::vertical()
+                    .id_source(scroll_id_src)
+                    .auto_shrink([false; 2]);
+                if let Some(target_row) = self.scroll_to_row.take() {
+                    let scroll_id = ui.make_persistent_id(scroll_id_src);
+                    let cur_y = egui::scroll_area::State::load(ctx, scroll_id)
+                        .map_or(0.0, |s| s.offset.y);
+                    let row_pitch = row_height + ui.spacing().item_spacing.y;
+                    let viewport_h = ui.available_height();
+                    if let Some(new_y) =
+                        compute_row_scroll_offset(cur_y, viewport_h, target_row, row_pitch)
+                    {
+                        scroll_area = scroll_area.vertical_scroll_offset(new_y);
+                    }
+                }
 
-                        for idx in row_range {
-                            let Some(entry) = tab.filtered_results.get(idx).cloned() else {
-                                continue;
-                            };
-                            ui.push_id(idx, |ui| {
-                                let is_selected = tab.selected_indices.contains(&idx);
+                scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    ui.set_width(ui.available_width());
 
-                                let (rect, response) = ui.allocate_at_least(
-                                    egui::vec2(ui.available_width(), row_height),
-                                    egui::Sense::click_and_drag(),
+                    for idx in row_range {
+                        let Some(entry) = tab.filtered_results.get(idx).cloned() else {
+                            continue;
+                        };
+                        ui.push_id(idx, |ui| {
+                            let is_selected = tab.selected_indices.contains(&idx);
+
+                            let (rect, response) = ui.allocate_at_least(
+                                egui::vec2(ui.available_width(), row_height),
+                                egui::Sense::click_and_drag(),
+                            );
+
+                            if is_selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.0_f32,
+                                    ui.visuals().selection.bg_fill,
                                 );
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.0_f32,
+                                    ui.visuals().widgets.hovered.bg_fill,
+                                );
+                            }
 
-                                if is_selected {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        2.0_f32,
-                                        ui.visuals().selection.bg_fill,
-                                    );
-                                } else if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        2.0_f32,
-                                        ui.visuals().widgets.hovered.bg_fill,
-                                    );
-                                }
-
-                                ui.allocate_ui_at_rect(rect, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(4.0);
-                                        let text_color = if is_selected {
-                                            egui::Color32::WHITE
-                                        } else {
-                                            ui.visuals().text_color()
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(&entry.name).color(text_color),
-                                        );
-                                        ui.weak(entry.path.to_string_lossy());
-                                    });
+                            ui.allocate_ui_at_rect(rect, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(4.0);
+                                    let text_color = if is_selected {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    ui.label(egui::RichText::new(&entry.name).color(text_color));
+                                    ui.weak(entry.path.to_string_lossy());
                                 });
+                            });
 
-                                if response.clicked() {
-                                    let modifiers = ui.input(|i| i.modifiers);
-                                    if modifiers.command {
-                                        if !tab.selected_indices.remove(&idx) {
-                                            tab.selected_indices.insert(idx);
-                                        }
-                                        tab.last_selected = Some(idx);
-                                    } else if modifiers.shift {
-                                        if let Some(last) = tab.last_selected {
-                                            let start = last.min(idx);
-                                            let end = last.max(idx);
-                                            for i in start..=end {
-                                                tab.selected_indices.insert(i);
-                                            }
-                                        } else {
-                                            tab.selected_indices.insert(idx);
+                            if response.clicked() {
+                                let modifiers = ui.input(|i| i.modifiers);
+                                if modifiers.command {
+                                    if !tab.selected_indices.remove(&idx) {
+                                        tab.selected_indices.insert(idx);
+                                    }
+                                    tab.last_selected = Some(idx);
+                                } else if modifiers.shift {
+                                    if let Some(last) = tab.last_selected {
+                                        let start = last.min(idx);
+                                        let end = last.max(idx);
+                                        for i in start..=end {
+                                            tab.selected_indices.insert(i);
                                         }
                                     } else {
-                                        tab.selected_indices.clear();
                                         tab.selected_indices.insert(idx);
-                                        tab.last_selected = Some(idx);
                                     }
+                                } else {
+                                    tab.selected_indices.clear();
+                                    tab.selected_indices.insert(idx);
+                                    tab.last_selected = Some(idx);
                                 }
+                            }
 
-                                if response.double_clicked() {
+                            if response.double_clicked() {
+                                let _ = crate::file_ops::open_path(&entry.path);
+                            }
+
+                            if response.drag_started() {
+                                if !is_selected {
+                                    tab.selected_indices.clear();
+                                    tab.selected_indices.insert(idx);
+                                }
+                                let paths: Vec<PathBuf> = tab
+                                    .selected_indices
+                                    .iter()
+                                    .filter_map(|&i| tab.filtered_results.get(i))
+                                    .map(|e| e.path.clone())
+                                    .collect();
+                                drag_req = Some(paths);
+                            }
+
+                            response.context_menu(|ui| {
+                                if ui.button("🚀 開く (Enter)").clicked() {
                                     let _ = crate::file_ops::open_path(&entry.path);
+                                    ui.close_menu();
                                 }
-
-                                if response.drag_started() {
-                                    if !is_selected {
-                                        tab.selected_indices.clear();
-                                        tab.selected_indices.insert(idx);
-                                    }
+                                if ui.button("🔍 エクスプローラーで表示").clicked() {
+                                    crate::file_ops::reveal_path(&entry.path);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("📋 ファイルをコピー (Ctrl+C)").clicked() {
+                                    tab.selected_indices.insert(idx);
                                     let paths: Vec<PathBuf> = tab
                                         .selected_indices
                                         .iter()
                                         .filter_map(|&i| tab.filtered_results.get(i))
                                         .map(|e| e.path.clone())
                                         .collect();
-                                    drag_req = Some(paths);
+                                    drag_handler::copy_to_clipboard(paths);
+                                    ui.close_menu();
                                 }
-
-                                response.context_menu(|ui| {
-                                    if ui.button("Open (Enter)").clicked() {
-                                        let _ = crate::file_ops::open_path(&entry.path);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Reveal in Explorer").clicked() {
-                                        let _ = open::that(
-                                            entry.path.parent().unwrap_or(&entry.path),
-                                        );
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Copy File (Ctrl+C)").clicked() {
-                                        tab.selected_indices.insert(idx);
-                                        let paths: Vec<PathBuf> = tab
-                                            .selected_indices
-                                            .iter()
-                                            .filter_map(|&i| tab.filtered_results.get(i))
-                                            .map(|e| e.path.clone())
-                                            .collect();
-                                        drag_handler::copy_to_clipboard(paths);
-                                        ui.close_menu();
-                                    }
-                                });
+                                if ui.button("📝 フルパスをコピー (Ctrl+Shift+C)").clicked() {
+                                    tab.selected_indices.insert(idx);
+                                    let mut indices: Vec<usize> =
+                                        tab.selected_indices.iter().copied().collect();
+                                    indices.sort_unstable();
+                                    let paths: Vec<PathBuf> = indices
+                                        .into_iter()
+                                        .filter_map(|i| tab.filtered_results.get(i))
+                                        .map(|e| e.path.clone())
+                                        .collect();
+                                    ctx.copy_text(format_paths_for_copy(&paths, PathCopyKind::Full));
+                                    ui.close_menu();
+                                }
                             });
-                        }
-                    });
+                        });
+                    }
+                });
             }
 
             if let Some((tab_id, q, s)) = filter_req {

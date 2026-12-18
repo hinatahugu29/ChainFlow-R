@@ -593,5 +593,27 @@
     "uploaded_images": [],
     "notes": "Step 3 完了・コミット済み。次は Step 4（SearchAppのUX改善）。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-18T22:30:00+09:00",
+    "user_request_summary": "Step 4としてSearchAppのUX改善（Reveal /select化、検索窓オートフォーカス、↑↓選択＆スクロール追従、フルパスコピー、フィルタ世代管理）を実装・テスト・コミット。",
+    "task_summary": "Step 4: SearchAppのUX改善とフィルタ世代管理",
+    "ai_interpretation": "つまり、Filerと並走するSearchツールでもキーボードだけで即検索・選択・起動・パスコピー・エクスプローラー選択表示ができるように使い勝手を揃えたいということですね。",
+    "status": "completed",
+    "duration_minutes": 2,
+    "files_changed": [
+      "src/search/app.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "SearchApp に起動直後/新規タブ/Ctrl+F時の検索欄オートフォーカスを追加",
+      "↑↓キーによる候補選択移動と compute_row_scroll_offset によるスクロール追従を実装",
+      "Reveal in Explorer を file_ops::reveal_path (/select) へ切り替え、Ctrl+Shift+C およびコンテキストメニューのフルパスコピーを追加",
+      "filter_gen 世代番号を導入して高速タイピング時の古いフィルタ結果を破棄するよう改善",
+      "cargo clippy --all-targets -- -D warnings（警告0件）および cargo test --all-targets（71 passed）を確認"
+    ],
+    "uploaded_images": [],
+    "notes": "Step 4 完了・コミット済み。次は最終の Step 5（不要依存整理・README同期・Releaseビルド）。",
+    "artifacts": []
   }
 ]
