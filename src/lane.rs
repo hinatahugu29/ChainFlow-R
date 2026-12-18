@@ -291,6 +291,7 @@ pub struct Lane {
     pub history_forward: Vec<PathBuf>,
     pub last_hovered_col_idx: Option<usize>,
     pub h_scroll_offset: f32,
+    pub h_max_scroll: f32,
 }
 
 impl Lane {
@@ -305,6 +306,7 @@ impl Lane {
             history_forward: Vec::new(),
             last_hovered_col_idx: None,
             h_scroll_offset: 0.0,
+            h_max_scroll: 0.0,
         }
     }
 
@@ -323,6 +325,7 @@ impl Lane {
         self.selected_paths.push(HashSet::new());
         self.last_hovered_col_idx = None;
         self.h_scroll_offset = 0.0;
+        self.h_max_scroll = 0.0;
     }
 
     pub fn root_path(&self) -> PathBuf {

@@ -52,6 +52,7 @@ pub struct FilerApp {
     pub dir_cache: DirCache,
     pub dir_watcher: DirWatcher,
     pub path_is_dir_cache: HashMap<PathBuf, bool>,
+    pub window_hwnd: isize,
     was_window_focused: bool,
 
     // ドラッグ＆ドロップ関連
@@ -140,6 +141,7 @@ impl FilerApp {
             dir_cache: DirCache::default(),
             dir_watcher: DirWatcher::new(cc.egui_ctx.clone()),
             path_is_dir_cache: HashMap::new(),
+            window_hwnd: crate::win_chrome::extract_hwnd(cc),
             was_window_focused: true,
             dragging_paths: None,
             fav_drag_idx: None,
@@ -374,6 +376,15 @@ impl FilerApp {
         }
     }
 
+    pub fn switch_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() && idx != self.active_tab_idx {
+            self.active_tab_idx = idx;
+            self.active_lane_idx = None;
+            self.active_col_idx = None;
+            self.mark_session_dirty();
+        }
+    }
+
     pub fn add_tab(&mut self, path: PathBuf) {
         let name = path
             .file_name()
@@ -385,6 +396,8 @@ impl FilerApp {
         self.tabs.push(new_tab);
         self.load_directory_for_section(lid, path);
         self.active_tab_idx = self.tabs.len() - 1;
+        self.active_lane_idx = None;
+        self.active_col_idx = None;
         self.tabs[self.active_tab_idx].update_name();
         self.mark_session_dirty();
     }
@@ -393,6 +406,8 @@ impl FilerApp {
         if self.tabs.len() > 1 {
             self.tabs.remove(self.active_tab_idx);
             self.active_tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+            self.active_lane_idx = None;
+            self.active_col_idx = None;
             self.mark_session_dirty();
         }
     }
@@ -400,6 +415,8 @@ impl FilerApp {
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
             self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
+            self.active_lane_idx = None;
+            self.active_col_idx = None;
             self.mark_session_dirty();
         }
     }
@@ -411,6 +428,8 @@ impl FilerApp {
             } else {
                 self.active_tab_idx -= 1;
             }
+            self.active_lane_idx = None;
+            self.active_col_idx = None;
             self.mark_session_dirty();
         }
     }

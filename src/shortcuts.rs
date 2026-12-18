@@ -190,30 +190,6 @@ pub fn handle_global_shortcuts(
     let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
     let ctrl_v_pressed = crate::drag_handler::poll_ctrl_v(&mut app.ctrl_v_was_down) && window_focused;
 
-    // 外部ファイルドロップ処理
-    if !ctx.input(|i| i.raw.dropped_files.is_empty()) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        let mut target_path = app
-            .hovered_lane_idx
-            .zip(app.hovered_col_idx)
-            .and_then(|(l, c)| first_section_path(app, l, c));
-
-        if target_path.is_none() {
-            if let Some(tab) = app.tabs.get(active_tab_idx) {
-                let l_idx = tab
-                    .last_active_lane_idx
-                    .min(tab.lanes.len().saturating_sub(1));
-                target_path = first_section_path(app, l_idx, 0);
-            }
-        }
-        if let Some(dest) = target_path {
-            let paths: Vec<PathBuf> = dropped.iter().filter_map(|f| f.path.clone()).collect();
-            if !paths.is_empty() {
-                actions.deferred_file_op = Some(FileOpAction::CopyTo(paths, dest));
-            }
-        }
-    }
-
     // コマンドパレット / 検索パレット / セッション保存（常に有効）
     if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
         app.palette_open = !app.palette_open;
@@ -343,12 +319,22 @@ pub fn handle_global_shortcuts(
         clear_active_selection(app);
     }
 
+    // クリップボード操作（Ctrl+V はタブ切替直後やホバー先へ確実に貼れるよう独立解決）
+    let clipboard_shortcuts = interpret_clipboard_input(read_clipboard_input(ctx, ctrl_v_pressed));
+    if clipboard_shortcuts.contains(&ClipboardShortcut::Paste) {
+        if let Some((l_idx, c_idx)) = resolve_paste_target_column(app) {
+            if let Some(dest) = first_section_path(app, l_idx, c_idx) {
+                actions.deferred_file_op = Some(FileOpAction::Paste(dest));
+            }
+        }
+    }
+
     // ファイル操作ショートカット（重複を解消して一本化）
     if let Some((l_idx, c_idx)) = resolve_target_column(app) {
         if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
             select_all_in_column(app, l_idx, c_idx);
         }
-        for shortcut in interpret_clipboard_input(read_clipboard_input(ctx, ctrl_v_pressed)) {
+        for shortcut in clipboard_shortcuts {
             match shortcut {
                 ClipboardShortcut::CopyPaths => {
                     let mut paths = collect_selected_paths(app, l_idx, c_idx);
@@ -381,11 +367,7 @@ pub fn handle_global_shortcuts(
                         actions.deferred_file_op = Some(FileOpAction::DeletePermanently(paths));
                     }
                 }
-                ClipboardShortcut::Paste => {
-                    if let Some(dest) = first_section_path(app, l_idx, c_idx) {
-                        actions.deferred_file_op = Some(FileOpAction::Paste(dest));
-                    }
-                }
+                ClipboardShortcut::Paste => {}
             }
         }
         // Shift なしの Delete は通常のキー入力として届く
@@ -472,8 +454,9 @@ pub fn handle_global_shortcuts(
             if delta != 0.0 {
                 if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
                     if let Some(lane) = tab.lanes.get_mut(l_idx) {
-                        // ホイール下で右へ、ホイール上で左へスクロール
-                        lane.h_scroll_offset = (lane.h_scroll_offset - delta * 1.5).max(0.0);
+                        // ホイール下で右へ、ホイール上で左へスクロール（実測の右端上限でクランプ）
+                        lane.h_scroll_offset =
+                            (lane.h_scroll_offset - delta * 1.5).clamp(0.0, lane.h_max_scroll);
                     }
                 }
             }
@@ -563,6 +546,21 @@ pub fn handle_global_shortcuts(
             }
         }
     }
+}
+
+/// 貼り付け (Ctrl+V) 先カラムを解決する。
+/// ホバー中カラムを最優先し、未ホバー時はアクティブカラム、タブ切替直後は既定カラムへフォールバックする。
+fn resolve_paste_target_column(app: &FilerApp) -> Option<(usize, usize)> {
+    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
+        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get(l) {
+                if c < lane.columns.len() {
+                    return Some((l, c));
+                }
+            }
+        }
+    }
+    resolve_or_default_column(app)
 }
 
 /// アクティブ（未設定時は最後のアクティブレーンの先頭カラム）を返す

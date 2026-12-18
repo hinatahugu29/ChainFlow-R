@@ -34,7 +34,7 @@ fn show_tab_bar(app: &mut FilerApp, ui: &mut egui::Ui, session_dirty: &mut bool)
             });
         }
         if let Some(idx) = switch_tab {
-            app.active_tab_idx = idx;
+            app.switch_tab(idx);
             *session_dirty = true;
         }
         if ui.button("+").on_hover_text("Ctrl + T").clicked() {
@@ -92,6 +92,23 @@ pub fn show_central_lanes(
     let mut history_nav: Option<(usize, bool)> = None;
     let mut refresh_lane_idx: Option<usize> = None;
 
+    // 外部からのファイルドラッグ／ドロップ時は Win32 実カーソル座標を取得して正確にペイン・フォルダを狙う
+    let ext_hovering = !ctx.input(|i| i.raw.hovered_files.is_empty());
+    let ext_dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    let ext_cursor_pos = if ext_hovering || !ext_dropped_paths.is_empty() {
+        crate::win_chrome::cursor_pos_in_window(app.window_hwnd, ctx)
+    } else {
+        None
+    };
+    let mut ext_drop_target: Option<PathBuf> = None;
+    let clipboard_can_paste = app.clipboard.is_some() || drag_handler::clipboard_has_files();
+
     egui::CentralPanel::default().show(ctx, |ui| {
         show_tab_bar(app, ui, &mut session_dirty);
         show_error_bar(app, ui);
@@ -104,9 +121,12 @@ pub fn show_central_lanes(
         let mut next_hovered_lane = None;
         let mut next_hovered_col = None;
 
+        let (ctrl_held, shift_held, alt_held) =
+            ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
         let scroll_output = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .vertical_scroll_offset(scroll_offset)
+            .enable_scrolling(!ctrl_held && !shift_held && !alt_held)
             .show(ui, |ui| {
                 let mut bucket_toggle_path: Option<PathBuf> = None;
                 let Some(tab) = app.tabs.get_mut(active_tab_idx) else {
@@ -206,6 +226,7 @@ pub fn show_central_lanes(
                                         let h_scroll_out = egui::ScrollArea::horizontal()
                                             .id_source((lane.id, "h_scroll"))
                                             .horizontal_scroll_offset(lane.h_scroll_offset)
+                                            .enable_scrolling(!ctrl_held && !shift_held)
                                             .show(ui, |ui| {
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(egui::Align::TOP),
@@ -301,8 +322,6 @@ pub fn show_central_lanes(
                                                                                 );
 
                                                                                 let row_h = 22.0;
-                                                                                let alt_held = ctx
-                                                                                    .input(|i| i.modifiers.alt);
                                                                                 egui::ScrollArea::vertical()
                                                                                     .id_source((
                                                                                         lane.id,
@@ -313,7 +332,11 @@ pub fn show_central_lanes(
                                                                                     .max_height(scroll_h)
                                                                                     .min_scrolled_height(scroll_h)
                                                                                     .auto_shrink([false, false])
-                                                                                    .enable_scrolling(!alt_held)
+                                                                                    .enable_scrolling(
+                                                                                        !ctrl_held
+                                                                                            && !shift_held
+                                                                                            && !alt_held,
+                                                                                    )
                                                                                     .show_rows(
                                                                                         ui,
                                                                                         row_h,
@@ -333,6 +356,7 @@ pub fn show_central_lanes(
                                                                                                     .get(col_idx),
                                                                                                 display_indices: &display_indices,
                                                                                                 section_entries: &section.entries,
+                                                                                                ext_cursor_pos,
                                                                                             };
                                                                                             let mut rstate = EntryRowState {
                                                                                                 renaming_path: &mut app.renaming_path,
@@ -344,6 +368,7 @@ pub fn show_central_lanes(
                                                                                                 next_selection: &mut app.next_selection,
                                                                                                 next_path_change: &mut app.next_path_change,
                                                                                                 bucket_toggle_path: &mut bucket_toggle_path,
+                                                                                                ext_drop_target: &mut ext_drop_target,
                                                                                                 actions,
                                                                                             };
                                                                                             for row_i in row_range {
@@ -390,10 +415,18 @@ pub fn show_central_lanes(
                                                                 if col_resp.rect.contains(pointer_pos) {
                                                                     next_hovered_lane = Some(lane_idx);
                                                                     next_hovered_col = Some(col_idx);
+                                                                }
 
-                                                                    if !ctx.input(|i| {
-                                                                        i.raw.hovered_files.is_empty()
-                                                                    }) {
+                                                                if let Some(ext_pos) = ext_cursor_pos {
+                                                                    if col_resp.rect.contains(ext_pos)
+                                                                        && ext_drop_target.is_none()
+                                                                    {
+                                                                        if let Some(sec) =
+                                                                            column.sections.first()
+                                                                        {
+                                                                            ext_drop_target =
+                                                                                Some(sec.path.clone());
+                                                                        }
                                                                         ui.painter().rect_stroke(
                                                                             col_resp.rect,
                                                                             2.0_f32,
@@ -420,8 +453,7 @@ pub fn show_central_lanes(
                                                                     &col_resp,
                                                                     ctx,
                                                                     column,
-                                                                    app.clipboard.is_some()
-                                                                        || crate::drag_handler::clipboard_has_files(),
+                                                                    clipboard_can_paste,
                                                                     actions,
                                                                 );
 
@@ -530,7 +562,14 @@ pub fn show_central_lanes(
                                                     },
                                                 );
                                             });
-                                        lane.h_scroll_offset = h_scroll_out.state.offset.x;
+                                        lane.h_max_scroll = (h_scroll_out.content_size.x
+                                            - h_scroll_out.inner_rect.width())
+                                        .max(0.0);
+                                        lane.h_scroll_offset = h_scroll_out
+                                            .state
+                                            .offset
+                                            .x
+                                            .clamp(0.0, lane.h_max_scroll);
 
                                         // レーン高さリサイズハンドル
                                         let l_res_rect = egui::Rect::from_min_max(
@@ -627,6 +666,27 @@ pub fn show_central_lanes(
                 let allow_move = ctx.input(|i| i.modifiers.shift);
                 drag_handler::start_drag_out(paths, allow_move);
             }
+        }
+    }
+
+    if ext_hovering {
+        ctx.request_repaint();
+    }
+    if !ext_dropped_paths.is_empty() {
+        let dest = ext_drop_target.or_else(|| {
+            app.tabs.get(active_tab_idx).and_then(|tab| {
+                let l_idx = tab
+                    .last_active_lane_idx
+                    .min(tab.lanes.len().saturating_sub(1));
+                tab.lanes
+                    .get(l_idx)
+                    .and_then(|l| l.columns.first())
+                    .and_then(|c| c.sections.first())
+                    .map(|s| s.path.clone())
+            })
+        });
+        if let Some(dest_dir) = dest {
+            actions.deferred_file_op = Some(FileOpAction::CopyTo(ext_dropped_paths, dest_dir));
         }
     }
 

@@ -10,6 +10,47 @@ pub fn load_app_icon() -> Option<eframe::egui::IconData> {
     })
 }
 
+/// `eframe::CreationContext` から Win32 の `HWND` 生値を取り出す（非 Windows は 0）
+#[cfg(windows)]
+pub fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = cc.window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            return win32.hwnd.get();
+        }
+    }
+    0
+}
+
+#[cfg(not(windows))]
+pub fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
+    0
+}
+
+/// 外部 OLE ドラッグ中でも正確なクライアント領域内ポインタ位置（egui 論理座標）を取得する
+#[cfg(windows)]
+pub fn cursor_pos_in_window(hwnd_raw: isize, ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    if hwnd_raw == 0 {
+        return ctx.pointer_latest_pos();
+    }
+    let mut pt = POINT::default();
+    let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(HWND(hwnd_raw), &mut pt).as_bool() };
+    if !ok {
+        return ctx.pointer_latest_pos();
+    }
+    let ppp = ctx.pixels_per_point().max(0.5);
+    Some(eframe::egui::pos2(pt.x as f32 / ppp, pt.y as f32 / ppp))
+}
+
+#[cfg(not(windows))]
+pub fn cursor_pos_in_window(_hwnd_raw: isize, ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    ctx.pointer_latest_pos()
+}
+
 /// Windows 10/11 のウィンドウタイトルバーをダークモードへ同期する
 #[cfg(windows)]
 pub fn apply_dark_title_bar(cc: &eframe::CreationContext<'_>) {

@@ -21,6 +21,7 @@ pub struct EntryRowContext<'a> {
     pub selected_set: Option<&'a HashSet<PathBuf>>,
     pub display_indices: &'a [usize],
     pub section_entries: &'a [DirEntry],
+    pub ext_cursor_pos: Option<egui::Pos2>,
 }
 
 pub struct EntryRowState<'a> {
@@ -33,6 +34,7 @@ pub struct EntryRowState<'a> {
     pub next_selection: &'a mut Option<crate::types::PendingSelection>,
     pub next_path_change: &'a mut Option<(usize, PathBuf)>,
     pub bucket_toggle_path: &'a mut Option<PathBuf>,
+    pub ext_drop_target: &'a mut Option<PathBuf>,
     pub actions: &'a mut FrameActions,
 }
 
@@ -136,6 +138,18 @@ pub fn show_entry_row(
         }
 
         show_entry_context_menu(&resp, ctx, entry, is_selected, in_bucket, rctx, state);
+
+        // 外部ファイルドロップ先（フォルダ行：Win32 実カーソル座標で正確に判定）
+        if let Some(ext_pos) = rctx.ext_cursor_pos {
+            if entry.is_dir && resp.rect.contains(ext_pos) {
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    2.0_f32,
+                    egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(0, 200, 255)),
+                );
+                *state.ext_drop_target = Some(entry.path.clone());
+            }
+        }
 
         // アプリ内ドロップ先（フォルダ行：ドラッグ中は座標と矩形の包含で判定）
         if let Some(src_paths) = state.dragging_paths.clone() {
