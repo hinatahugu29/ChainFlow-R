@@ -239,18 +239,31 @@ pub struct FileMetaSummary {
 pub struct ConflictPrompt {
     pub src: FileMetaSummary,
     pub dst: FileMetaSummary,
+    /// 「別名で保存」選択時に使う事前計算済みパス（UI スレッドで I/O しないため）
+    pub rename_target: PathBuf,
     pub apply_to_all: bool,
 }
 
 #[derive(Clone, Debug)]
+pub enum PreparedTransferItem {
+    Ready {
+        src: PathBuf,
+        target: PathBuf,
+    },
+    Conflict {
+        src: FileMetaSummary,
+        dst: FileMetaSummary,
+        rename_target: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct PendingTransfer {
-    pub remaining: std::collections::VecDeque<PathBuf>,
+    pub remaining: std::collections::VecDeque<PreparedTransferItem>,
     pub dest_dir: PathBuf,
     pub action: ClipboardAction,
     pub apply_all: Option<ConflictResolution>,
     pub planned_pairs: Vec<(PathBuf, PathBuf)>,
-    /// 貼り付けで同じフォルダへコピーした時に別名で複製するか
-    pub duplicate_in_place: bool,
     pub active_conflict: Option<ConflictPrompt>,
 }
 
@@ -307,6 +320,11 @@ pub enum AppMessage {
     PathKindResolved {
         path: PathBuf,
         is_dir: bool,
+    },
+    TransferPrepared {
+        items: Vec<PreparedTransferItem>,
+        dest_dir: PathBuf,
+        action: ClipboardAction,
     },
     FileOperationProgress {
         op_id: u64,

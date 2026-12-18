@@ -21,7 +21,7 @@ use crate::tools::{self, ExternalTool};
 use crate::types::{
     ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
     FileOpAction, FileTheme, PaletteMode, PendingTransfer, PermanentDeletePrompt,
-    QuickAccessConfig, QuickAccessItem, TabSession,
+    PreparedTransferItem, QuickAccessConfig, QuickAccessItem, TabSession,
 };
 use crate::ui;
 use crate::undo::{self, UndoStack};
@@ -905,6 +905,23 @@ impl FilerApp {
                     self.pending_path_kind_checks.remove(&path);
                     self.path_is_dir_cache.insert(path, is_dir);
                 }
+                AppMessage::TransferPrepared {
+                    items,
+                    dest_dir,
+                    action,
+                } => {
+                    if !items.is_empty() {
+                        self.pending_transfer = Some(PendingTransfer {
+                            remaining: VecDeque::from(items),
+                            dest_dir,
+                            action,
+                            apply_all: None,
+                            planned_pairs: Vec::new(),
+                            active_conflict: None,
+                        });
+                        self.advance_pending_transfer();
+                    }
+                }
                 AppMessage::FileOperationProgress {
                     op_id,
                     completed,
@@ -999,16 +1016,15 @@ impl FilerApp {
         if paths.is_empty() {
             return;
         }
-        self.pending_transfer = Some(PendingTransfer {
-            remaining: VecDeque::from(paths),
+        // 大量ファイル・SMB 上でも UI スレッドを止めないよう、事前衝突チェックをバックグラウンドで実行する
+        file_ops::spawn_prepare_transfer(
+            &self.rt,
+            self.tx.clone(),
+            paths,
             dest_dir,
             action,
             duplicate_in_place,
-            apply_all: None,
-            planned_pairs: Vec::new(),
-            active_conflict: None,
-        });
-        self.advance_pending_transfer();
+        );
     }
 
     pub fn resolve_active_conflict(&mut self, resolution: ConflictResolution, apply_all: bool) {
@@ -1023,9 +1039,10 @@ impl FilerApp {
             pending.apply_all = Some(resolution);
         }
         if let Some(conflict) = pending.active_conflict.take() {
-            if let Some(target) = file_ops::resolve_conflict_target(
-                &conflict.src.path,
-                &conflict.dst.path,
+            if let Some(target) = file_ops::resolve_prepared_conflict(
+                &conflict.src,
+                &conflict.dst,
+                &conflict.rename_target,
                 resolution,
             ) {
                 pending.planned_pairs.push((conflict.src.path, target));
@@ -1038,39 +1055,35 @@ impl FilerApp {
         let mut finished: Option<(Vec<(PathBuf, PathBuf)>, ClipboardAction)> = None;
 
         if let Some(pending) = self.pending_transfer.as_mut() {
-            while let Some(src) = pending.remaining.pop_front() {
-                let Some(name) = src.file_name() else {
-                    continue;
-                };
-                let default_target = pending.dest_dir.join(name);
-                // Windows は大文字小文字を区別しないため、表記揺れのある同一パスも「同じ場所」とみなす。
-                // （別物と判定すると衝突ダイアログ →「上書き」で移動元自身を消してしまう）
-                if file_ops::same_path(&src, &default_target) {
-                    // 貼り付けで同じフォルダへコピーした時はエクスプローラー同様に別名で複製する
-                    if pending.duplicate_in_place && pending.action == ClipboardAction::Copy {
-                        pending
-                            .planned_pairs
-                            .push((src, file_ops::generate_unique_path(&default_target)));
+            while let Some(item) = pending.remaining.pop_front() {
+                match item {
+                    PreparedTransferItem::Ready { src, target } => {
+                        pending.planned_pairs.push((src, target));
                     }
-                    continue;
-                }
-                if default_target.exists() {
-                    if let Some(res) = pending.apply_all {
-                        if let Some(target) =
-                            file_ops::resolve_conflict_target(&src, &default_target, res)
-                        {
-                            pending.planned_pairs.push((src, target));
+                    PreparedTransferItem::Conflict {
+                        src,
+                        dst,
+                        rename_target,
+                    } => {
+                        if let Some(res) = pending.apply_all {
+                            if let Some(target) = file_ops::resolve_prepared_conflict(
+                                &src,
+                                &dst,
+                                &rename_target,
+                                res,
+                            ) {
+                                pending.planned_pairs.push((src.path, target));
+                            }
+                        } else {
+                            pending.active_conflict = Some(ConflictPrompt {
+                                src,
+                                dst,
+                                rename_target,
+                                apply_to_all: false,
+                            });
+                            return;
                         }
-                    } else {
-                        pending.active_conflict = Some(ConflictPrompt {
-                            src: file_ops::summarize_path_meta(&src),
-                            dst: file_ops::summarize_path_meta(&default_target),
-                            apply_to_all: false,
-                        });
-                        return;
                     }
-                } else {
-                    pending.planned_pairs.push((src, default_target));
                 }
             }
             finished = Some((std::mem::take(&mut pending.planned_pairs), pending.action));

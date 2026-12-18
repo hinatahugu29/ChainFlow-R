@@ -10,6 +10,7 @@ use crate::runtime::Runtime;
 use crate::shortcut_lnk;
 use crate::types::{
     AppMessage, ClipboardAction, ConflictResolution, DirEntry, FileMetaSummary,
+    PreparedTransferItem,
 };
 use crate::undo::UndoRecord;
 
@@ -217,6 +218,83 @@ pub fn generate_unique_path(target: &Path) -> PathBuf {
         }
     }
     parent.join(format!("{}_copy", stem))
+}
+
+/// 事前取得済みのメタデータを使って、UI スレッド I/O なしで衝突解決先パスを返す
+pub fn resolve_prepared_conflict(
+    src: &FileMetaSummary,
+    dst: &FileMetaSummary,
+    rename_target: &Path,
+    resolution: ConflictResolution,
+) -> Option<PathBuf> {
+    match resolution {
+        ConflictResolution::Overwrite => Some(dst.path.clone()),
+        ConflictResolution::OverwriteIfNewer => {
+            if src.modified_ts > dst.modified_ts {
+                Some(dst.path.clone())
+            } else {
+                None
+            }
+        }
+        ConflictResolution::Skip | ConflictResolution::CancelAll => None,
+        ConflictResolution::Rename => Some(rename_target.to_path_buf()),
+    }
+}
+
+/// バックグラウンドスレッドで全転送候補の衝突有無・メタデータ・別名パスを事前計算する
+pub fn prepare_transfer_items(
+    paths: Vec<PathBuf>,
+    dest_dir: &Path,
+    action: ClipboardAction,
+    duplicate_in_place: bool,
+) -> Vec<PreparedTransferItem> {
+    let mut items = Vec::with_capacity(paths.len());
+    for src in paths {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let default_target = dest_dir.join(name);
+        if same_path(&src, &default_target) {
+            if duplicate_in_place && action == ClipboardAction::Copy {
+                items.push(PreparedTransferItem::Ready {
+                    src,
+                    target: generate_unique_path(&default_target),
+                });
+            }
+            continue;
+        }
+        if default_target.exists() {
+            items.push(PreparedTransferItem::Conflict {
+                src: summarize_path_meta(&src),
+                dst: summarize_path_meta(&default_target),
+                rename_target: generate_unique_path(&default_target),
+            });
+        } else {
+            items.push(PreparedTransferItem::Ready {
+                src,
+                target: default_target,
+            });
+        }
+    }
+    items
+}
+
+pub fn spawn_prepare_transfer(
+    rt: &Runtime,
+    tx: Sender<AppMessage>,
+    paths: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    action: ClipboardAction,
+    duplicate_in_place: bool,
+) {
+    rt.spawn_blocking(move || {
+        let items = prepare_transfer_items(paths, &dest_dir, action, duplicate_in_place);
+        let _ = tx.send(AppMessage::TransferPrepared {
+            items,
+            dest_dir,
+            action,
+        });
+    });
 }
 
 /// 衝突解決方針に従って最終的な出力先パスを返す（スキップ時は `None`）
@@ -1272,6 +1350,46 @@ mod tests {
         );
         let renamed = resolve_conflict_target(&src, &dst, ConflictResolution::Rename).unwrap();
         assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "dst (1).txt");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_transfer_items_classifies_ready_duplicate_and_conflict() {
+        let root = make_temp_dir("prepare_transfer");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let fresh = src_dir.join("fresh.txt");
+        let clash = src_dir.join("clash.txt");
+        std::fs::write(&fresh, "a").unwrap();
+        std::fs::write(&clash, "b").unwrap();
+        std::fs::write(dst_dir.join("clash.txt"), "old").unwrap();
+
+        let items = prepare_transfer_items(
+            vec![fresh.clone(), clash.clone()],
+            &dst_dir,
+            ClipboardAction::Copy,
+            false,
+        );
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], PreparedTransferItem::Ready { src, .. } if src == &fresh));
+        assert!(matches!(
+            &items[1],
+            PreparedTransferItem::Conflict { src, rename_target, .. }
+            if src.path == clash && rename_target.file_name().unwrap().to_str().unwrap() == "clash (1).txt"
+        ));
+
+        // 同一フォルダへのコピー貼り付けは別名 Ready になる
+        let dup = prepare_transfer_items(vec![fresh.clone()], &src_dir, ClipboardAction::Copy, true);
+        assert_eq!(dup.len(), 1);
+        assert!(matches!(
+            &dup[0],
+            PreparedTransferItem::Ready { target, .. }
+            if target.file_name().unwrap().to_str().unwrap() == "fresh (1).txt"
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
