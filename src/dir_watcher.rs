@@ -2,97 +2,129 @@ use eframe::egui;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
 /// イベントが途切れなくても（大量コピー中など）この間隔で一度は反映する
 const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(2);
 
-/// 現在開いているフォルダのみを非再帰で監視し、300ms デバウンス付きで変更通知を返すウォッチャー
+enum WatcherCmd {
+    Sync(HashSet<PathBuf>),
+    ClearFailed,
+}
+
+/// 現在開いているフォルダのみを非再帰で監視し、300ms デバウンス付きで変更通知を返すウォッチャー。
+/// `watch()` / `unwatch()` / `is_dir()` は専用バックグラウンドスレッドで実行し、
+/// SMB 遅延や切断中 NAS でも UI スレッドを一切ブロックしない。
 pub struct DirWatcher {
-    watcher: Option<RecommendedWatcher>,
+    cmd_tx: Option<Sender<WatcherCmd>>,
     rx: Receiver<PathBuf>,
-    watched: HashSet<PathBuf>,
-    failed: HashSet<PathBuf>,
+    desired: HashSet<PathBuf>,
     /// 変更待ちのフォルダ → (最初のイベント時刻, 最後のイベント時刻)
     pending: HashMap<PathBuf, (Instant, Instant)>,
 }
 
 impl DirWatcher {
     pub fn new(ctx: egui::Context) -> Self {
-        let (tx, rx) = channel();
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                let mut sent = false;
-                for path in event.paths {
-                    // イベントパス自身、またはその親ディレクトリを通知対象とする
-                    let _ = tx.send(path.clone());
-                    if let Some(parent) = path.parent() {
-                        let _ = tx.send(parent.to_path_buf());
+        let (event_tx, event_rx) = channel();
+        let (cmd_tx, cmd_rx) = channel::<WatcherCmd>();
+
+        let spawned = std::thread::Builder::new()
+            .name("chainflow-dir-watcher".to_string())
+            .spawn(move || {
+                let mut watcher: Option<RecommendedWatcher> =
+                    notify::recommended_watcher(move |res: notify::Result<Event>| {
+                        if let Ok(event) = res {
+                            let mut sent = false;
+                            for path in event.paths {
+                                let _ = event_tx.send(path.clone());
+                                if let Some(parent) = path.parent() {
+                                    let _ = event_tx.send(parent.to_path_buf());
+                                }
+                                sent = true;
+                            }
+                            if sent {
+                                ctx.request_repaint();
+                            }
+                        }
+                    })
+                    .ok();
+
+                let mut watched: HashSet<PathBuf> = HashSet::new();
+                let mut failed: HashSet<PathBuf> = HashSet::new();
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let Some(w) = watcher.as_mut() else {
+                        continue;
+                    };
+                    match cmd {
+                        WatcherCmd::ClearFailed => {
+                            failed.clear();
+                        }
+                        WatcherCmd::Sync(mut latest_desired) => {
+                            // キューに後続の Sync が溜まっていれば最新だけ処理する
+                            while let Ok(next_cmd) = cmd_rx.try_recv() {
+                                match next_cmd {
+                                    WatcherCmd::Sync(d) => latest_desired = d,
+                                    WatcherCmd::ClearFailed => failed.clear(),
+                                }
+                            }
+
+                            let to_remove: Vec<PathBuf> = watched
+                                .iter()
+                                .filter(|p| !latest_desired.contains(*p))
+                                .cloned()
+                                .collect();
+                            for dir in to_remove {
+                                let _ = w.unwatch(&dir);
+                                watched.remove(&dir);
+                            }
+                            failed.retain(|p| latest_desired.contains(p));
+
+                            for dir in &latest_desired {
+                                if !watched.contains(dir) && !failed.contains(dir) {
+                                    if dir.is_dir()
+                                        && w.watch(dir, RecursiveMode::NonRecursive).is_ok()
+                                    {
+                                        watched.insert(dir.clone());
+                                    } else {
+                                        failed.insert(dir.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
-                    sent = true;
                 }
-                if sent {
-                    ctx.request_repaint();
-                }
-            }
-        })
-        .ok();
+            })
+            .is_ok();
 
         Self {
-            watcher,
-            rx,
-            watched: HashSet::new(),
-            failed: HashSet::new(),
+            cmd_tx: spawned.then_some(cmd_tx),
+            rx: event_rx,
+            desired: HashSet::new(),
             pending: HashMap::new(),
         }
     }
 
     pub fn clear_failed(&mut self) {
-        self.failed.clear();
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(WatcherCmd::ClearFailed);
+            if !self.desired.is_empty() {
+                let _ = tx.send(WatcherCmd::Sync(self.desired.clone()));
+            }
+        }
     }
 
-    /// 監視対象ディレクトリ集合を差分更新する（開いていないフォルダは即座に解除）
+    /// 監視対象ディレクトリ集合を差分更新する（UI スレッドでは集合比較とチャネル送信のみ）
     pub fn sync_watched_dirs(&mut self, desired: &HashSet<PathBuf>) {
-        let Some(watcher) = &mut self.watcher else {
-            return;
-        };
-
-        // 既に全要素が watched/failed に揃っていて削除対象もなければ何もしない（毎フレームの負荷ゼロ）
-        let needs_remove = self.watched.iter().any(|p| !desired.contains(p));
-        let needs_add = desired
-            .iter()
-            .any(|p| !self.watched.contains(p) && !self.failed.contains(p));
-        if !needs_remove && !needs_add {
+        if self.desired == *desired {
             return;
         }
-
-        if needs_remove {
-            let to_remove: Vec<PathBuf> = self
-                .watched
-                .iter()
-                .filter(|p| !desired.contains(*p))
-                .cloned()
-                .collect();
-            for dir in to_remove {
-                let _ = watcher.unwatch(&dir);
-                self.watched.remove(&dir);
-                self.pending.remove(&dir);
-            }
-            self.failed.retain(|p| desired.contains(p));
-        }
-
-        if needs_add {
-            for dir in desired {
-                if !self.watched.contains(dir) && !self.failed.contains(dir) {
-                    if dir.is_dir() && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
-                        self.watched.insert(dir.clone());
-                    } else {
-                        self.failed.insert(dir.clone());
-                    }
-                }
-            }
+        self.desired = desired.clone();
+        self.pending.retain(|p, _| self.desired.contains(p));
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(WatcherCmd::Sync(self.desired.clone()));
         }
     }
 
@@ -131,14 +163,14 @@ impl DirWatcher {
     }
 
     fn match_watched_dir(&self, candidate: &Path) -> Option<PathBuf> {
-        if self.watched.contains(candidate) {
+        if self.desired.contains(candidate) {
             return Some(candidate.to_path_buf());
         }
         // Windows の大文字小文字揺れ吸収
         #[cfg(windows)]
         {
             let cand_lower = candidate.to_string_lossy().to_lowercase();
-            for w in &self.watched {
+            for w in &self.desired {
                 if w.to_string_lossy().to_lowercase() == cand_lower {
                     return Some(w.clone());
                 }
@@ -161,10 +193,9 @@ mod tests {
     fn match_watched_dir_matches_exact_and_case_insensitive_on_windows() {
         let (_tx, rx) = channel();
         let mut dw = DirWatcher {
-            watcher: None,
+            cmd_tx: None,
             rx,
-            watched: HashSet::from([PathBuf::from(r"C:\Users\Test\Desktop")]),
-            failed: HashSet::new(),
+            desired: HashSet::from([PathBuf::from(r"C:\Users\Test\Desktop")]),
             pending: HashMap::new(),
         };
         assert_eq!(
@@ -178,7 +209,6 @@ mod tests {
         );
         assert!(dw.match_watched_dir(Path::new(r"C:\Other")).is_none());
 
-        // デバウンス待機ロジックの基本確認
         let (ready, pending) = dw.poll_changed_dirs();
         assert!(ready.is_empty());
         assert!(!pending);
@@ -187,23 +217,27 @@ mod tests {
     #[test]
     fn continuous_events_still_flush_after_max_wait() {
         let start = Instant::now();
-        // 最後のイベント直後なので通常は待つ
-        assert!(!is_ready(start + Duration::from_millis(100), start, start + Duration::from_millis(50)));
-        // イベントが続いていても最大待ち時間を過ぎれば反映する
+        assert!(!is_ready(
+            start + Duration::from_millis(100),
+            start,
+            start + Duration::from_millis(50)
+        ));
         assert!(is_ready(
             start + MAX_DEBOUNCE_WAIT,
             start,
             start + MAX_DEBOUNCE_WAIT - Duration::from_millis(10)
         ));
-        // 静かになれば通常のデバウンスで反映する
-        assert!(is_ready(start + Duration::from_millis(400), start, start + Duration::from_millis(50)));
+        assert!(is_ready(
+            start + Duration::from_millis(400),
+            start,
+            start + Duration::from_millis(50)
+        ));
 
         let (_tx, rx) = channel();
         let mut dw = DirWatcher {
-            watcher: None,
+            cmd_tx: None,
             rx,
-            watched: HashSet::new(),
-            failed: HashSet::new(),
+            desired: HashSet::new(),
             pending: HashMap::new(),
         };
         let old = Instant::now() - Duration::from_secs(3);

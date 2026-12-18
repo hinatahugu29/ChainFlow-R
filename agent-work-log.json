@@ -637,5 +637,44 @@
     "uploaded_images": [],
     "notes": "俯瞰レビューで抽出した全5ステップの改善を個別コミットで完了。ローカルはクリーン状態。",
     "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-18T22:39:00+09:00",
+    "user_request_summary": "5ステップの改善完了後に、他に気になる点がないか追加で確認してほしいとの依頼。",
+    "task_summary": "残存する改善ポイント（DirWatcherのSMB同期watch・大量貼り付け事前チェック・CLI引数・UX小物）の洗い出し",
+    "ai_interpretation": "つまり、今回の5ステップで主要な懸念は潰れたものの、まだ見落としている潜在リスク（特にSMB周り）や実運用であると嬉しい仕上げ要素が残っていないか確認したいということですね。",
+    "status": "completed",
+    "duration_minutes": 2,
+    "files_changed": [
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "src/dir_watcher.rs・src/preview.rs・src/ui/lane_view/header.rs を追加確認",
+      "DirWatcher::sync_watched_dirs 内の UI スレッド同期 dir.is_dir()/watch() など、残存する気になる点を整理",
+      "agent-work-log.json へ作業履歴を追記"
+    ],
+    "uploaded_images": [],
+    "notes": "緊急度の高いバグは残っておらず、残りはSMBエッジケース対策と実運用向けの仕上げ項目。",
+    "artifacts": []
+  },
+  {
+    "timestamp": "2026-12-18T22:40:00+09:00",
+    "user_request_summary": "残存する改善ポイント4項目をリスク勘案しつつ順次実装・コミットしてほしいとの依頼（/goal）。Step 1としてDirWatcherのwatch/unwatchを専用スレッドへ完全非同期化。",
+    "task_summary": "Step 1: DirWatcher の watch/unwatch/is_dir 専用スレッド非同期化",
+    "ai_interpretation": "つまり、SMB共有や切断中NASを開いた際にDirWatcher::sync_watched_dirsがUIスレッド上で同期ハンドル取得を行ってフリーズするリスクを、専用ワーカースレッド分離によってゼロにしたいということですね。",
+    "status": "completed",
+    "duration_minutes": 2,
+    "files_changed": [
+      "src/dir_watcher.rs",
+      "agent-work-log.json"
+    ],
+    "executed_actions": [
+      "DirWatcher が RecommendedWatcher を専用スレッド（chainflow-dir-watcher）へ委譲し、UIスレッドは差分検知とチャネル送信のみ行う設計へ変更",
+      "連続 Sync 要求の最新合流（coalescing）を実装",
+      "cargo clippy --all-targets -- -D warnings（警告0件）および cargo test --all-targets（71 passed）を確認"
+    ],
+    "uploaded_images": [],
+    "notes": "Step 1 完了・コミット済み。次は Step 2（起動引数・閉じたタブ復元・トースト通知）。",
+    "artifacts": []
   }
 ]
