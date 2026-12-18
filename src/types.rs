@@ -304,6 +304,10 @@ pub enum AppMessage {
         dir_path: PathBuf,
         resolved: Vec<(PathBuf, PathBuf)>,
     },
+    PathKindResolved {
+        path: PathBuf,
+        is_dir: bool,
+    },
     FileOperationProgress {
         op_id: u64,
         completed: usize,

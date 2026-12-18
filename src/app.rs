@@ -52,6 +52,7 @@ pub struct FilerApp {
     pub dir_cache: DirCache,
     pub dir_watcher: DirWatcher,
     pub path_is_dir_cache: HashMap<PathBuf, bool>,
+    pending_path_kind_checks: HashSet<PathBuf>,
     pub window_hwnd: isize,
     was_window_focused: bool,
 
@@ -141,6 +142,7 @@ impl FilerApp {
             dir_cache: DirCache::default(),
             dir_watcher: DirWatcher::new(cc.egui_ctx.clone()),
             path_is_dir_cache: HashMap::new(),
+            pending_path_kind_checks: HashSet::new(),
             window_hwnd: crate::win_chrome::extract_hwnd(cc),
             was_window_focused: true,
             dragging_paths: None,
@@ -203,7 +205,7 @@ impl FilerApp {
     }
 
     pub fn record_recent_path(&mut self, path: &Path) {
-        if !path.is_dir() {
+        if path.as_os_str().is_empty() || self.path_is_dir_cache.get(path) == Some(&false) {
             return;
         }
         self.recent_paths.retain(|p| p.as_path() != path);
@@ -264,22 +266,35 @@ impl FilerApp {
         }
     }
 
-    /// UI 描画中に毎フレーム `is_dir()`（SMB I/O）が走らないよう結果をキャッシュして返す
+    /// UI 描画中に同期 `is_dir()`（特にオフライン SMB での長時間フリーズ）が走らないよう、
+    /// 未キャッシュのパスはバックグラウンドで判定し、完了までは拡張子有無から暫定値を返す。
     pub fn cached_is_dir(&mut self, path: &Path) -> bool {
         if let Some(&is_dir) = self.path_is_dir_cache.get(path) {
             return is_dir;
         }
-        let is_dir = path.is_dir();
-        self.path_is_dir_cache.insert(path.to_path_buf(), is_dir);
-        is_dir
+        if !self.pending_path_kind_checks.contains(path) {
+            let owned = path.to_path_buf();
+            self.pending_path_kind_checks.insert(owned.clone());
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                let is_dir = owned.is_dir();
+                let _ = tx.send(AppMessage::PathKindResolved {
+                    path: owned,
+                    is_dir,
+                });
+            });
+        }
+        // ドライブ直下または拡張子なしならフォルダとみなす暫定値
+        path.extension().is_none()
     }
 
     pub fn force_refresh_all(&mut self) {
-        // F5 時は伏せていたパスも実体の有無を確かめ直して再表示を許可する
-        self.hidden_deleted_paths.retain(|p| !p.exists());
+        // F5 時は伏せ札をすべて解除し、最新の一覧をバックグラウンドから取り直す
+        self.hidden_deleted_paths.clear();
         self.dir_cache.invalidate_all();
         self.dir_watcher.clear_failed();
         self.path_is_dir_cache.clear();
+        self.pending_path_kind_checks.clear();
         self.preview_cache.invalidate();
         self.reload_all_sections();
     }
@@ -298,8 +313,9 @@ impl FilerApp {
         }
         for (_, p) in &loads {
             self.dir_cache.invalidate(p);
+            self.hidden_deleted_paths
+                .retain(|hp| hp.parent() != Some(p.as_path()));
         }
-        self.hidden_deleted_paths.retain(|p| !p.exists());
         for (lid, p) in loads {
             file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lid, p);
         }
@@ -662,8 +678,15 @@ impl FilerApp {
         if self.tabs.is_empty() {
             return;
         }
-        if path.is_file() {
-            let _ = file_ops::open_path(&path);
+        // 既知のファイル（またはローカルファイル）は関連付け起動。ネットワークパスでは UI スレッドで同期 stat しない。
+        let is_known_file = match self.path_is_dir_cache.get(&path) {
+            Some(&is_dir) => !is_dir,
+            None => !file_ops::is_network_path(&path) && path.is_file(),
+        };
+        if is_known_file {
+            if let Err(e) = file_ops::open_path(&path) {
+                self.last_errors = vec![e];
+            }
             return;
         }
         let t_idx = self.active_tab_idx;
@@ -736,14 +759,15 @@ impl FilerApp {
                         ctx.request_repaint();
                         continue;
                     }
-                    // 実体が再作成されていた場合は伏せ札を自動解除する
+                    // バックグラウンド列挙に現れた項目は、ローカルであれば実在確定として伏せ札を解除する
                     if !self.hidden_deleted_paths.is_empty() {
-                        for e in &entries {
-                            if self.hidden_deleted_paths.contains(&e.path) && e.path.exists() {
+                        if !file_ops::is_network_path(&path) {
+                            for e in &entries {
                                 self.hidden_deleted_paths.remove(&e.path);
                             }
+                        } else {
+                            entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
                         }
-                        entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
                     }
                     let entries: crate::types::EntryList = std::sync::Arc::new(entries);
                     self.dir_cache.insert(path.clone(), entries.clone());
@@ -801,6 +825,10 @@ impl FilerApp {
                             self.pending_lnk_open = Some((t, l, c, lnk));
                         }
                     }
+                }
+                AppMessage::PathKindResolved { path, is_dir } => {
+                    self.pending_path_kind_checks.remove(&path);
+                    self.path_is_dir_cache.insert(path, is_dir);
                 }
                 AppMessage::FileOperationProgress {
                     op_id,
