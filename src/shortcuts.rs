@@ -70,8 +70,19 @@ pub fn apply_column_resize(lane: &mut Lane, c_idx: usize, delta: f32) {
 }
 
 /// 現在の操作対象となる (lane_idx, col_idx) を解決する。
-/// 明示選択（active）を優先し、未設定時のみホバー位置をフォールバックする。
+/// ホバー中カラムに選択項目があればそちらを優先し、なければ明示選択（active）、未設定時はホバー位置を使う。
 fn resolve_target_column(app: &FilerApp) -> Option<(usize, usize)> {
+    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
+        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get(l) {
+                if c < lane.columns.len()
+                    && lane.selected_paths.get(c).is_some_and(|s| !s.is_empty())
+                {
+                    return Some((l, c));
+                }
+            }
+        }
+    }
     if let (Some(l), Some(c)) = (app.active_lane_idx, app.active_col_idx) {
         if let Some(tab) = app.tabs.get(app.active_tab_idx) {
             if let Some(lane) = tab.lanes.get(l) {
@@ -91,6 +102,34 @@ fn resolve_target_column(app: &FilerApp) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// ホバー中のペイン（未ホバー時はアクティブペイン、さらに未設定時は既定ペイン）を返す。
+/// `Alt+D` / `Ctrl+A` / `Ctrl+V` / `Alt+←→` / `Backspace` などペイン単位の操作に使用する。
+fn resolve_hovered_or_active_column(app: &FilerApp) -> Option<(usize, usize)> {
+    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
+        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get(l) {
+                if c < lane.columns.len() {
+                    return Some((l, c));
+                }
+            }
+        }
+    }
+    if let Some(l) = app.hovered_lane_idx {
+        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
+            if let Some(lane) = tab.lanes.get(l) {
+                if !lane.columns.is_empty() {
+                    let c = lane
+                        .last_hovered_col_idx
+                        .filter(|&ci| ci < lane.columns.len())
+                        .unwrap_or(0);
+                    return Some((l, c));
+                }
+            }
+        }
+    }
+    resolve_or_default_column(app)
 }
 
 fn collect_selected_paths(app: &FilerApp, l_idx: usize, c_idx: usize) -> Vec<PathBuf> {
@@ -240,7 +279,7 @@ pub fn handle_global_shortcuts(
             egui::Key::D,
         ))
     }) {
-        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+        if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.focus_address_bar_lane_idx = Some(l_idx);
         }
         return;
@@ -287,13 +326,13 @@ pub fn handle_global_shortcuts(
 
     // 履歴の戻る / 進む (Alt + ← / →)
     if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
-        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+        if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.lane_go_back(l_idx);
         }
         return;
     }
     if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
-        if let Some((l_idx, _)) = resolve_or_default_column(app) {
+        if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.lane_go_forward(l_idx);
         }
         return;
@@ -319,10 +358,15 @@ pub fn handle_global_shortcuts(
         clear_active_selection(app);
     }
 
-    // クリップボード操作（Ctrl+V はタブ切替直後やホバー先へ確実に貼れるよう独立解決）
+    // ペイン単位ショートカット（Ctrl+A / Ctrl+V はホバー中ペインを最優先）
+    if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
+        if let Some((l_idx, c_idx)) = resolve_hovered_or_active_column(app) {
+            select_all_in_column(app, l_idx, c_idx);
+        }
+    }
     let clipboard_shortcuts = interpret_clipboard_input(read_clipboard_input(ctx, ctrl_v_pressed));
     if clipboard_shortcuts.contains(&ClipboardShortcut::Paste) {
-        if let Some((l_idx, c_idx)) = resolve_paste_target_column(app) {
+        if let Some((l_idx, c_idx)) = resolve_hovered_or_active_column(app) {
             if let Some(dest) = first_section_path(app, l_idx, c_idx) {
                 actions.deferred_file_op = Some(FileOpAction::Paste(dest));
             }
@@ -331,9 +375,6 @@ pub fn handle_global_shortcuts(
 
     // ファイル操作ショートカット（重複を解消して一本化）
     if let Some((l_idx, c_idx)) = resolve_target_column(app) {
-        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
-            select_all_in_column(app, l_idx, c_idx);
-        }
         for shortcut in clipboard_shortcuts {
             match shortcut {
                 ClipboardShortcut::CopyPaths => {
@@ -548,21 +589,6 @@ pub fn handle_global_shortcuts(
     }
 }
 
-/// 貼り付け (Ctrl+V) 先カラムを解決する。
-/// ホバー中カラムを最優先し、未ホバー時はアクティブカラム、タブ切替直後は既定カラムへフォールバックする。
-fn resolve_paste_target_column(app: &FilerApp) -> Option<(usize, usize)> {
-    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
-        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get(l) {
-                if c < lane.columns.len() {
-                    return Some((l, c));
-                }
-            }
-        }
-    }
-    resolve_or_default_column(app)
-}
-
 /// アクティブ（未設定時は最後のアクティブレーンの先頭カラム）を返す
 fn resolve_or_default_column(app: &FilerApp) -> Option<(usize, usize)> {
     if let Some(pair) = resolve_target_column(app) {
@@ -680,7 +706,7 @@ fn navigate_left(app: &mut FilerApp) {
 }
 
 fn navigate_parent_dir(app: &mut FilerApp) {
-    let Some((l_idx, _)) = resolve_or_default_column(app) else {
+    let Some((l_idx, _)) = resolve_hovered_or_active_column(app) else {
         return;
     };
     let parent = app
