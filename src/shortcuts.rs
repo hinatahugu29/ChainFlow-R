@@ -236,6 +236,7 @@ pub fn handle_global_shortcuts(
             app.palette_input.clear();
             app.palette_mode = PaletteMode::Command;
             app.palette_selected_idx = 0;
+            app.palette_target_col = resolve_hovered_or_active_column(app);
         }
     }
     if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
@@ -291,6 +292,22 @@ pub fn handle_global_shortcuts(
     }
 
     // タブ・レーン操作
+    if ctx.input_mut(|i| {
+        i.modifiers.ctrl
+            && i.modifiers.shift
+            && i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab)
+    }) {
+        app.prev_tab();
+        return;
+    }
+    if ctx.input_mut(|i| {
+        i.modifiers.ctrl
+            && !i.modifiers.shift
+            && i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)
+    }) {
+        app.next_tab();
+        return;
+    }
     if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl) {
         app.add_tab(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\")));
     }
@@ -649,9 +666,10 @@ fn navigate_vertical(app: &mut FilerApp, delta: isize) {
         Some((path, new_row))
     })();
 
-    if let Some((path, _)) = next_target {
+    if let Some((path, new_row)) = next_target {
         app.active_lane_idx = Some(l_idx);
         app.active_col_idx = Some(c_idx);
+        app.scroll_to_row = Some((l_idx, c_idx, new_row));
         app.select_entries(active_tab_idx, l_idx, c_idx, vec![path], false, false);
     }
 }
@@ -690,6 +708,7 @@ fn navigate_right(app: &mut FilerApp) {
         app.active_lane_idx = Some(l_idx);
         app.active_col_idx = Some(next_c);
         if let Some(path) = first_child {
+            app.scroll_to_row = Some((l_idx, next_c, 0));
             app.select_entries(active_tab_idx, l_idx, next_c, vec![path], false, false);
         }
     }

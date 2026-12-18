@@ -86,6 +86,8 @@ pub struct FilerApp {
     pub palette_input: String,
     pub palette_mode: PaletteMode,
     pub palette_selected_idx: usize,
+    /// パレットを開いた瞬間の対象ペイン（マウスがパレット窓に乗っても直前のホバーペインを保持）
+    pub palette_target_col: Option<(usize, usize)>,
 
     // プレビュー表示
     pub show_preview: bool,
@@ -98,6 +100,8 @@ pub struct FilerApp {
     pub next_selection: Option<crate::types::PendingSelection>,
     pub focus_address_bar_lane_idx: Option<usize>,
     pub focus_col_filter: Option<(usize, usize)>,
+    /// キーボード選択移動時のスクロール追従先: `(lane_idx, col_idx, row_idx)`
+    pub scroll_to_row: Option<(usize, usize, usize)>,
 
     // セッション自動保存のダーティ管理（毎フレーム書き込み防止）
     session_dirty: bool,
@@ -166,6 +170,7 @@ impl FilerApp {
             palette_input: String::new(),
             palette_mode: PaletteMode::Command,
             palette_selected_idx: 0,
+            palette_target_col: None,
             show_preview,
             preview_path: None,
             preview_cache: PreviewCache::default(),
@@ -174,6 +179,7 @@ impl FilerApp {
             next_selection: None,
             focus_address_bar_lane_idx: None,
             focus_col_filter: None,
+            scroll_to_row: None,
             session_dirty: false,
             last_session_dirty_at: None,
         };
@@ -419,9 +425,17 @@ impl FilerApp {
     }
 
     pub fn close_active_tab(&mut self) {
-        if self.tabs.len() > 1 {
-            self.tabs.remove(self.active_tab_idx);
-            self.active_tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+        self.close_tab(self.active_tab_idx);
+    }
+
+    pub fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() > 1 && idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.active_tab_idx >= self.tabs.len() {
+                self.active_tab_idx = self.tabs.len() - 1;
+            } else if idx < self.active_tab_idx {
+                self.active_tab_idx = self.active_tab_idx.saturating_sub(1);
+            }
             self.active_lane_idx = None;
             self.active_col_idx = None;
             self.mark_session_dirty();

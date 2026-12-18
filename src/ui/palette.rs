@@ -80,9 +80,9 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                                 || (is_selected && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let target_col = app
-                                    .active_lane_idx
-                                    .zip(app.active_col_idx)
-                                    .or_else(|| app.hovered_lane_idx.zip(app.hovered_col_idx));
+                                    .palette_target_col
+                                    .or_else(|| app.hovered_lane_idx.zip(app.hovered_col_idx))
+                                    .or_else(|| app.active_lane_idx.zip(app.active_col_idx));
 
                                 let current_path = target_col
                                     .and_then(|(l_idx, c_idx)| {

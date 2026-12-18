@@ -13,10 +13,32 @@ use crate::types::{ClipboardAction, FileOpAction};
 use self::entry_row::{show_entry_row, EntryRowContext, EntryRowState};
 use self::header::{show_column_context_menu, show_lane_header, show_section_header};
 
+/// キーボード移動で対象行が可視範囲外に出た場合だけ最小移動後のスクロールオフセットを返す
+pub fn compute_row_scroll_offset(
+    current_offset: f32,
+    viewport_h: f32,
+    row_idx: usize,
+    row_pitch: f32,
+) -> Option<f32> {
+    if viewport_h <= 0.0 || row_pitch <= 0.0 {
+        return None;
+    }
+    let row_top = row_idx as f32 * row_pitch;
+    let row_bottom = row_top + row_pitch;
+    if row_top < current_offset {
+        Some(row_top.max(0.0))
+    } else if row_bottom > current_offset + viewport_h {
+        Some((row_bottom - viewport_h).max(0.0))
+    } else {
+        None
+    }
+}
+
 fn show_tab_bar(app: &mut FilerApp, ui: &mut egui::Ui, session_dirty: &mut bool) {
     let active_tab_idx = app.active_tab_idx;
     ui.horizontal(|ui| {
         let mut switch_tab = None;
+        let mut close_tab_idx = None;
         for (idx, tab) in app.tabs.iter().enumerate() {
             let is_active = idx == active_tab_idx;
             let text = if is_active {
@@ -28,14 +50,21 @@ fn show_tab_bar(app: &mut FilerApp, ui: &mut egui::Ui, session_dirty: &mut bool)
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if ui.selectable_label(is_active, text).clicked() {
+                let resp = ui.selectable_label(is_active, text);
+                if resp.clicked() {
                     switch_tab = Some(idx);
+                }
+                if resp.middle_clicked() {
+                    close_tab_idx = Some(idx);
                 }
             });
         }
         if let Some(idx) = switch_tab {
             app.switch_tab(idx);
             *session_dirty = true;
+        }
+        if let Some(idx) = close_tab_idx {
+            app.close_tab(idx);
         }
         if ui.button("+").on_hover_text("Ctrl + T").clicked() {
             app.add_tab(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\")));
@@ -322,13 +351,14 @@ pub fn show_central_lanes(
                                                                                 );
 
                                                                                 let row_h = 22.0;
-                                                                                egui::ScrollArea::vertical()
-                                                                                    .id_source((
-                                                                                        lane.id,
-                                                                                        col_idx,
-                                                                                        sec_idx,
-                                                                                        &section.path,
-                                                                                    ))
+                                                                                let sec_scroll_id_src = (
+                                                                                    lane.id,
+                                                                                    col_idx,
+                                                                                    sec_idx,
+                                                                                    &section.path,
+                                                                                );
+                                                                                let mut sec_scroll = egui::ScrollArea::vertical()
+                                                                                    .id_source(sec_scroll_id_src)
                                                                                     .max_height(scroll_h)
                                                                                     .min_scrolled_height(scroll_h)
                                                                                     .auto_shrink([false, false])
@@ -336,7 +366,27 @@ pub fn show_central_lanes(
                                                                                         !ctrl_held
                                                                                             && !shift_held
                                                                                             && !alt_held,
-                                                                                    )
+                                                                                    );
+                                                                                if sec_idx == 0 {
+                                                                                    if let Some((tl, tc, tr)) = app.scroll_to_row {
+                                                                                        if tl == lane_idx && tc == col_idx {
+                                                                                            let scroll_id = ui.make_persistent_id(sec_scroll_id_src);
+                                                                                            let cur_y = egui::scroll_area::State::load(ctx, scroll_id)
+                                                                                                .map_or(0.0, |s| s.offset.y);
+                                                                                            let row_pitch = row_h + ui.spacing().item_spacing.y;
+                                                                                            if let Some(new_y) = compute_row_scroll_offset(
+                                                                                                cur_y,
+                                                                                                scroll_h,
+                                                                                                tr,
+                                                                                                row_pitch,
+                                                                                            ) {
+                                                                                                sec_scroll = sec_scroll.vertical_scroll_offset(new_y);
+                                                                                            }
+                                                                                            app.scroll_to_row = None;
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                sec_scroll
                                                                                     .show_rows(
                                                                                         ui,
                                                                                         row_h,
@@ -749,4 +799,19 @@ pub fn show_drag_ghost(app: &FilerApp, ctx: &egui::Context) {
             });
         });
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_row_scroll_offset_only_moves_when_row_is_out_of_view() {
+        // 可視範囲内 (0..250) の行 3 (75..100) は移動不要
+        assert_eq!(compute_row_scroll_offset(0.0, 250.0, 3, 25.0), None);
+        // 下にはみ出た行 12 (300..325) は 325 - 250 = 75 へスクロール
+        assert_eq!(compute_row_scroll_offset(0.0, 250.0, 12, 25.0), Some(75.0));
+        // 上にはみ出た行 2 (50..75) は 50 へスクロール
+        assert_eq!(compute_row_scroll_offset(100.0, 250.0, 2, 25.0), Some(50.0));
+    }
 }
