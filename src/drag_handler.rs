@@ -337,7 +337,7 @@ pub fn clipboard_sequence() -> u32 {
 }
 
 /// Ctrl+V が「押された瞬間」かを判定する（前回の押下状態を `was_down` に保持する）。
-/// egui-winit 0.27 はクリップボードにテキストが無いと Ctrl+V を何のイベントにもしないため、
+/// egui-winit はクリップボードにテキスト（0.38 以降は画像も）が無いと Ctrl+V を何のイベントにもしないため、
 /// ファイルだけが入っている時の貼り付けはキー状態を直接見て検知する。
 pub fn poll_ctrl_v(was_down: &mut bool) -> bool {
     const VK_CONTROL: i32 = 0x11;

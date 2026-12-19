@@ -27,7 +27,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             ext, original_size, ..
         } => {
             if let Some(tex) = app.preview_cache.thumbnail_texture(ctx) {
-                let tex_size = tex.size_vec2();
+                let tex_size = tex.resolution_vec2();
                 let max_w = ui.available_width().max(64.0);
                 let scale = (max_w / tex_size.x.max(1.0)).min(1.0);
                 let display_size = tex_size * scale;
@@ -58,7 +58,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                 ui.separator();
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(content).monospace()).wrap(true));
+                ui.add(egui::Label::new(egui::RichText::new(content).monospace()).wrap());
             });
         }
         PreviewContent::Table {
@@ -68,7 +68,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             let active_sheet = *active_sheet;
             if sheets.len() > 1 {
                 egui::ScrollArea::horizontal()
-                    .id_source("preview_sheet_tabs")
+                    .id_salt("preview_sheet_tabs")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (idx, s) in sheets.iter().enumerate() {
@@ -106,7 +106,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                     .unwrap_or(1)
                     .max(1);
                 egui::ScrollArea::both()
-                    .id_source(("preview_table", active_sheet))
+                    .id_salt(("preview_table", active_sheet))
                     .show(ui, |ui| {
                         egui::Grid::new(("preview_grid", active_sheet))
                             .num_columns(col_count)
@@ -152,7 +152,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
             }
             ui.separator();
             egui::ScrollArea::vertical()
-                .id_source("preview_zip_entries")
+                .id_salt("preview_zip_entries")
                 .show(ui, |ui| {
                     for entry in entries.iter() {
                         ui.horizontal(|ui| {
@@ -193,7 +193,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
     }
 }
 
-pub fn show_preview_panel(app: &mut FilerApp, ctx: &egui::Context) {
+pub fn show_preview_panel(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui) {
     if app.show_preview || app.show_quick_look {
         let preview_path = app.preview_path.clone();
         app.preview_cache
@@ -203,10 +203,11 @@ pub fn show_preview_panel(app: &mut FilerApp, ctx: &egui::Context) {
     }
 
     let mut close_clicked = false;
-    egui::SidePanel::right("preview_panel")
+    let mut shown = app.show_preview;
+    egui::Panel::right("preview_panel")
         .resizable(true)
-        .default_width(320.0)
-        .show_animated(ctx, app.show_preview, |ui| {
+        .default_size(320.0)
+        .show_collapsible(root, &mut shown, |ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.heading("📄 Preview");
@@ -230,7 +231,7 @@ pub fn show_preview_panel(app: &mut FilerApp, ctx: &egui::Context) {
             });
         });
 
-    if close_clicked {
+    if close_clicked || (app.show_preview && !shown) {
         app.show_preview = false;
         app.mark_session_dirty();
     }

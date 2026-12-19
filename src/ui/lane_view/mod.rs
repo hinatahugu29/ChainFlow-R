@@ -111,6 +111,7 @@ fn show_error_bar(app: &mut FilerApp, ui: &mut egui::Ui) {
 pub fn show_central_lanes(
     app: &mut FilerApp,
     ctx: &egui::Context,
+    root: &mut egui::Ui,
     prev_hovered_lane: Option<usize>,
     prev_hovered_col: Option<usize>,
     actions: &mut FrameActions,
@@ -127,7 +128,7 @@ pub fn show_central_lanes(
         i.raw
             .dropped_files
             .iter()
-            .filter_map(|f| f.path.clone())
+            .map(|f| f.path().to_path_buf())
             .collect()
     });
     let ext_cursor_pos = if ext_hovering || !ext_dropped_paths.is_empty() {
@@ -138,7 +139,7 @@ pub fn show_central_lanes(
     let mut ext_drop_target: Option<PathBuf> = None;
     let clipboard_can_paste = app.clipboard.is_some() || drag_handler::clipboard_has_files();
 
-    egui::CentralPanel::default().show(ctx, |ui| {
+    egui::CentralPanel::default().show(root, |ui| {
         show_tab_bar(app, ui, &mut session_dirty);
         show_error_bar(app, ui);
 
@@ -155,7 +156,7 @@ pub fn show_central_lanes(
         let scroll_output = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .vertical_scroll_offset(scroll_offset)
-            .enable_scrolling(!ctrl_held && !shift_held && !alt_held)
+            .scroll_source(if !ctrl_held && !shift_held && !alt_held { egui::scroll_area::ScrollSource::ALL } else { egui::scroll_area::ScrollSource::SCROLL_BAR })
             .show(ui, |ui| {
                 let mut bucket_toggle_path: Option<PathBuf> = None;
                 let Some(tab) = app.tabs.get_mut(active_tab_idx) else {
@@ -253,9 +254,9 @@ pub fn show_central_lanes(
                                         }
 
                                         let h_scroll_out = egui::ScrollArea::horizontal()
-                                            .id_source((lane.id, "h_scroll"))
+                                            .id_salt((lane.id, "h_scroll"))
                                             .horizontal_scroll_offset(lane.h_scroll_offset)
-                                            .enable_scrolling(!ctrl_held && !shift_held)
+                                            .scroll_source(if !ctrl_held && !shift_held { egui::scroll_area::ScrollSource::ALL } else { egui::scroll_area::ScrollSource::SCROLL_BAR })
                                             .show(ui, |ui| {
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(egui::Align::TOP),
@@ -358,21 +359,23 @@ pub fn show_central_lanes(
                                                                                     &section.path,
                                                                                 );
                                                                                 let mut sec_scroll = egui::ScrollArea::vertical()
-                                                                                    .id_source(sec_scroll_id_src)
+                                                                                    .id_salt(sec_scroll_id_src)
                                                                                     .max_height(scroll_h)
                                                                                     .min_scrolled_height(scroll_h)
                                                                                     .auto_shrink([false, false])
-                                                                                    .enable_scrolling(
-                                                                                        !ctrl_held
-                                                                                            && !shift_held
-                                                                                            && !alt_held,
+                                                                                    .scroll_source(
+                                                                                        if !ctrl_held && !shift_held && !alt_held {
+                                                                                            egui::scroll_area::ScrollSource::ALL
+                                                                                        } else {
+                                                                                            egui::scroll_area::ScrollSource::SCROLL_BAR
+                                                                                        },
                                                                                     );
                                                                                 if sec_idx == 0 {
                                                                                     if let Some((tl, tc, tr)) = app.scroll_to_row {
                                                                                         if tl == lane_idx && tc == col_idx {
                                                                                             let scroll_id = ui.make_persistent_id(sec_scroll_id_src);
                                                                                             let cur_y = egui::scroll_area::State::load(ctx, scroll_id)
-                                                                                                .map_or(0.0, |s| s.offset.y);
+                                                                                                .map_or(0.0, |s| s.clamped_offset().y);
                                                                                             let row_pitch = row_h + ui.spacing().item_spacing.y;
                                                                                             if let Some(new_y) = compute_row_scroll_offset(
                                                                                                 cur_y,
@@ -486,6 +489,7 @@ pub fn show_central_lanes(
                                                                                     0, 200, 255,
                                                                                 ),
                                                                             ),
+                                                                            egui::StrokeKind::Middle,
                                                                         );
                                                                         ui.painter().text(
                                                                             col_resp.rect.center(),
@@ -526,6 +530,7 @@ pub fn show_central_lanes(
                                                                                     80, 180, 255,
                                                                                 ),
                                                                             ),
+                                                                            egui::StrokeKind::Middle,
                                                                         );
                                                                         if !ctx.input(|i| {
                                                                             i.pointer.any_down()
@@ -574,7 +579,7 @@ pub fn show_central_lanes(
                                                                         );
                                                                     let res_resp = ui.interact(
                                                                         res_rect,
-                                                                        ui.id().with(("res", col_idx)),
+                                                                        ui.scope_id().with(("res", col_idx)),
                                                                         egui::Sense::drag(),
                                                                     );
                                                                     if res_resp.dragged() {
@@ -617,7 +622,7 @@ pub fn show_central_lanes(
                                         .max(0.0);
                                         lane.h_scroll_offset = h_scroll_out
                                             .state
-                                            .offset
+                                            .clamped_offset()
                                             .x
                                             .clamp(0.0, lane.h_max_scroll);
 
@@ -634,7 +639,7 @@ pub fn show_central_lanes(
                                         );
                                         let l_res_resp = ui.interact(
                                             l_res_rect,
-                                            ui.id().with("lh_res"),
+                                            ui.scope_id().with("lh_res"),
                                             egui::Sense::drag(),
                                         );
                                         if l_res_resp.dragged() {
@@ -681,8 +686,8 @@ pub fn show_central_lanes(
             // ミニマップ（中央パネルより先に描画される）が次フレームで使う実測値
             t.content_height = scroll_output.content_size.y;
             t.viewport_height = scroll_output.inner_rect.height();
-            if (t.scroll_offset - scroll_output.state.offset.y).abs() > 0.5 {
-                t.scroll_offset = scroll_output.state.offset.y;
+            if (t.scroll_offset - scroll_output.state.clamped_offset().y).abs() > 0.5 {
+                t.scroll_offset = scroll_output.state.clamped_offset().y;
                 session_dirty = true;
             }
         }
@@ -708,7 +713,7 @@ pub fn show_central_lanes(
     if app.dragging_paths.is_some() && ctx.input(|i| i.pointer.primary_down()) {
         let out_of_window = ctx
             .pointer_latest_pos()
-            .is_none_or(|pos| !ctx.screen_rect().contains(pos));
+            .is_none_or(|pos| !ctx.content_rect().contains(pos));
         let alt_pressed = ctx.input(|i| i.modifiers.alt);
         let unfocused = !ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if out_of_window || alt_pressed || unfocused {
@@ -760,7 +765,7 @@ pub fn show_drag_ghost(app: &FilerApp, ctx: &egui::Context) {
         return;
     };
 
-    egui::Area::new(egui::Id::new("drag_ghost"))
+    egui::Area::new(egui::Id::unique("drag_ghost"))
         .fixed_pos(pos + egui::vec2(16.0, 16.0))
         .order(egui::Order::Tooltip)
         .interactable(false)

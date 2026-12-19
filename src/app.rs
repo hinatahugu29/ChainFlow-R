@@ -1473,7 +1473,8 @@ impl eframe::App for FilerApp {
         self.save_session_now();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         // ドライブの追加・取り外しを 1 秒ごとに確認する（GetLogicalDrives は I/O を伴わない軽い呼び出し）
         if self.last_drive_check.elapsed() >= Duration::from_secs(1) {
             self.last_drive_check = std::time::Instant::now();
@@ -1533,13 +1534,14 @@ impl eframe::App for FilerApp {
         self.hovered_lane_idx = None;
         self.hovered_col_idx = None;
 
-        ui::status_bar::show_status_bar(self, ctx);
-        ui::sidebar::show_sidebar(self, ctx);
-        ui::minimap::show_minimap(self, ctx, prev_hovered_lane);
-        ui::preview_panel::show_preview_panel(self, ctx);
+        ui::status_bar::show_status_bar(self, root);
+        ui::sidebar::show_sidebar(self, ctx, root);
+        ui::minimap::show_minimap(self, ctx, root, prev_hovered_lane);
+        ui::preview_panel::show_preview_panel(self, ctx, root);
         ui::lane_view::show_central_lanes(
             self,
             ctx,
+            root,
             prev_hovered_lane,
             prev_hovered_col,
             &mut actions,

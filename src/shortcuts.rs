@@ -173,8 +173,9 @@ fn first_section_path(app: &FilerApp, l_idx: usize, c_idx: usize) -> Option<Path
 }
 
 /// グローバルショートカットおよびホバーカラム操作を一元的に処理する
-/// egui-winit 0.27 は Ctrl+C / Ctrl+X / Ctrl+V / Shift+Delete をキー入力（`key_pressed`）ではなく
-/// `Copy` / `Cut` / `Paste` イベントへ変換するため、それらを解釈してファイル操作に対応付ける
+/// egui-winit は Ctrl+C / Ctrl+X / Ctrl+V / Shift+Delete をキー入力（`key_pressed`）ではなく
+/// `Copy` / `Cut` / `Paste` イベントへ変換するため、それらを解釈してファイル操作に対応付ける。
+/// （0.38 以降、Ctrl+Shift+C は `Copy` にならず通常のキー入力として届くので、そちらも見る）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardInput {
     pub copy: bool,
@@ -196,6 +197,19 @@ pub enum ClipboardShortcut {
     DeletePermanently,
     /// Ctrl+V
     Paste,
+}
+
+/// Ctrl+Shift+C の押下（egui-winit 0.38 以降は `Event::Copy` ではなくキー入力として届く）
+pub fn is_ctrl_shift_c(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key {
+            key: egui::Key::C,
+            pressed: true,
+            modifiers,
+            ..
+        } if (modifiers.ctrl || modifiers.command) && modifiers.shift
+    )
 }
 
 pub fn interpret_clipboard_input(input: ClipboardInput) -> Vec<ClipboardShortcut> {
@@ -233,6 +247,7 @@ fn read_clipboard_input(ctx: &egui::Context, ctrl_v_pressed: bool) -> ClipboardI
                 egui::Event::Copy => input.copy = true,
                 egui::Event::Cut => input.cut = true,
                 egui::Event::Paste(_) => input.paste = true,
+                e if is_ctrl_shift_c(e) => input.copy = true,
                 _ => {}
             }
         }
@@ -310,7 +325,7 @@ pub fn handle_global_shortcuts(
     }
 
     // テキスト入力中はファイル操作・単一キーを抑制
-    if ctx.wants_keyboard_input() {
+    if ctx.egui_wants_keyboard_input() {
         return;
     }
 
@@ -532,7 +547,7 @@ pub fn handle_global_shortcuts(
         let zoom_delta = ctx.input(|i| i.zoom_delta());
 
         if is_alt && !is_ctrl && !is_shift {
-            let raw_scroll = ctx.input(|i| i.raw_scroll_delta);
+            let raw_scroll = ctx.input(raw_wheel_delta);
             let delta = if scroll_delta.y != 0.0 {
                 scroll_delta.y
             } else if raw_scroll.y != 0.0 {
@@ -550,7 +565,7 @@ pub fn handle_global_shortcuts(
                 }
             }
         } else if is_ctrl {
-            let raw_scroll = ctx.input(|i| i.raw_scroll_delta);
+            let raw_scroll = ctx.input(raw_wheel_delta);
             let delta = if zoom_delta != 1.0 {
                 (zoom_delta - 1.0) * 300.0
             } else if scroll_delta.y != 0.0 {
@@ -812,8 +827,48 @@ fn select_all_in_column(app: &mut FilerApp, l_idx: usize, c_idx: usize) {
     }
 }
 
+/// このフレームのマウスホイール量（スムージング前）。行単位の量は egui の既定に合わせて点へ換算する
+pub fn raw_wheel_delta(i: &egui::InputState) -> egui::Vec2 {
+    i.raw
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                egui::MouseWheelUnit::Point => *delta,
+                egui::MouseWheelUnit::Line => *delta * 40.0,
+                egui::MouseWheelUnit::Page => *delta * i.content_rect().height(),
+            }),
+            _ => None,
+        })
+        .fold(egui::Vec2::ZERO, |acc, d| acc + d)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctrl_shift_c_key_event_counts_as_copy_paths() {
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        assert!(is_ctrl_shift_c(&key(egui::Key::C, true, ctrl_shift)));
+        assert!(!is_ctrl_shift_c(&key(egui::Key::C, false, ctrl_shift)));
+        assert!(!is_ctrl_shift_c(&key(egui::Key::C, true, egui::Modifiers::CTRL)));
+        assert!(!is_ctrl_shift_c(&key(egui::Key::X, true, ctrl_shift)));
+
+        let input = ClipboardInput {
+            copy: true,
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(interpret_clipboard_input(input), vec![ClipboardShortcut::CopyPaths]);
+    }
+
     use super::*;
 
     #[test]

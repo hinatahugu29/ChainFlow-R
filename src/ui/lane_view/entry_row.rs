@@ -111,7 +111,7 @@ pub fn show_entry_row(
                 .rect_filled(name_rect, 2.0_f32, ui.visuals().widgets.hovered.bg_fill);
         }
 
-        ui.allocate_ui_at_rect(name_rect.shrink2(egui::vec2(4.0, 0.0)), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect.shrink2(egui::vec2(4.0, 0.0))), |ui| {
             let text_color = if is_selected {
                 egui::Color32::WHITE
             } else {
@@ -119,7 +119,7 @@ pub fn show_entry_row(
             };
             ui.add(
                 egui::Label::new(egui::RichText::new(&display_label).color(text_color))
-                    .truncate(true)
+                    .truncate()
                     .selectable(false),
             );
         });
@@ -146,6 +146,7 @@ pub fn show_entry_row(
                     resp.rect,
                     2.0_f32,
                     egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(0, 200, 255)),
+                    egui::StrokeKind::Middle,
                 );
                 *state.ext_drop_target = Some(entry.path.clone());
             }
@@ -161,6 +162,7 @@ pub fn show_entry_row(
                     resp.rect,
                     2.0_f32,
                     egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 180, 255)),
+                    egui::StrokeKind::Middle,
                 );
                 if !ctx.input(|inp| inp.pointer.any_down()) {
                     let dest = entry.path.clone();
@@ -349,7 +351,7 @@ fn show_entry_context_menu(
 
         if !entry.is_dir_like() && ui.button("🚀 開く (Enter)").clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::Open(entry.path.clone()));
-            ui.close_menu();
+            ui.close();
         }
 
         if !office_targets.is_empty() {
@@ -360,7 +362,7 @@ fn show_entry_context_menu(
             };
             if ui.button(label).clicked() {
                 state.actions.deferred_file_op = Some(FileOpAction::ConvertToPdf(office_targets));
-                ui.close_menu();
+                ui.close();
             }
         }
 
@@ -371,7 +373,7 @@ fn show_entry_context_menu(
         };
         if ui.button(compress_label).clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::CompressToZip(target_paths.clone()));
-            ui.close_menu();
+            ui.close();
         }
 
         if !zip_targets.is_empty() {
@@ -382,14 +384,14 @@ fn show_entry_context_menu(
             };
             if ui.button(extract_label).clicked() {
                 state.actions.deferred_file_op = Some(FileOpAction::ExtractZip(zip_targets));
-                ui.close_menu();
+                ui.close();
             }
         }
 
         if let Some(target_dir) = &entry.resolved_dir_target {
             if ui.button("🔗 リンク先フォルダへ移動").clicked() {
                 *state.next_path_change = Some((rctx.lane_idx, target_dir.clone()));
-                ui.close_menu();
+                ui.close();
             }
         }
 
@@ -400,45 +402,45 @@ fn show_entry_context_menu(
         };
         if ui.button(bucket_label).clicked() {
             *state.bucket_toggle_path = Some(entry.path.clone());
-            ui.close_menu();
+            ui.close();
         }
 
         if ui.button("🔍 エクスプローラーで表示").clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::Reveal(entry.path.clone()));
-            ui.close_menu();
+            ui.close();
         }
 
         ui.separator();
 
         if ui.button("✂ 切り取り (Ctrl+X)").clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::Cut(target_paths.clone()));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("📋 コピー (Ctrl+C)").clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::Copy(target_paths.clone()));
-            ui.close_menu();
+            ui.close();
         }
 
         ui.menu_button("📋 パスをコピー", |ui| {
             if ui.button("フルパスをコピー (Ctrl+Shift+C)").clicked() {
                 ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::Full));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("引用符付きでコピー (\"...\")").clicked() {
                 ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::Quoted));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("ファイル名 / フォルダ名をコピー").clicked() {
                 ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::FileName));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("親フォルダのパスをコピー").clicked() {
                 ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::ParentDir));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button("POSIX 形式 (/) でコピー").clicked() {
                 ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::Posix));
-                ui.close_menu();
+                ui.close();
             }
         });
 
@@ -446,16 +448,16 @@ fn show_entry_context_menu(
 
         if ui.button("✏ 名前変更 (F2)").clicked() {
             *state.renaming_path = Some((entry.path.clone(), entry.name.clone(), true));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("🗑 ゴミ箱へ移動 (Del)").clicked() {
             state.actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(target_paths.clone()));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("⚠ 完全に削除 (Shift+Del)").clicked() {
             state.actions.deferred_file_op =
                 Some(FileOpAction::DeletePermanently(target_paths));
-            ui.close_menu();
+            ui.close();
         }
     });
 }

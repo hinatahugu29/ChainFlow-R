@@ -218,7 +218,8 @@ impl SearchApp {
 }
 
 impl eframe::App for SearchApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         self.handle_messages(ctx);
 
         // --- Shortcuts ---
@@ -259,11 +260,13 @@ impl eframe::App for SearchApp {
         }
 
         // 検索ボックス入力中はコピーや Enter 実行を奪わない
-        if !ctx.wants_keyboard_input() {
-            // egui-winit 0.27 では Ctrl+C / Ctrl+Shift+C は Copy イベントとして届く
+        if !ctx.egui_wants_keyboard_input() {
+            // Ctrl+C は Copy イベント、Ctrl+Shift+C は（egui-winit 0.38 以降）通常のキー入力として届く
             let (has_copy, shift_down) = ctx.input(|i| {
                 (
-                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Copy) || crate::shortcuts::is_ctrl_shift_c(e)
+                    }),
                     i.modifiers.shift,
                 )
             });
@@ -279,7 +282,7 @@ impl eframe::App for SearchApp {
             }
         }
 
-        egui::TopBottomPanel::top("search_top").show(ctx, |ui| {
+        egui::Panel::top("search_top").show(root, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let mut close_idx = None;
@@ -303,7 +306,7 @@ impl eframe::App for SearchApp {
             ui.add_space(4.0);
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root, |ui| {
             let mut filter_req = None;
             let mut drag_req = None;
             let mut rescan_req = false;
@@ -357,12 +360,12 @@ impl eframe::App for SearchApp {
                 let total_rows = tab.filtered_results.len();
                 let scroll_id_src = ("search_results", tab_id);
                 let mut scroll_area = egui::ScrollArea::vertical()
-                    .id_source(scroll_id_src)
+                    .id_salt(scroll_id_src)
                     .auto_shrink([false; 2]);
                 if let Some(target_row) = self.scroll_to_row.take() {
                     let scroll_id = ui.make_persistent_id(scroll_id_src);
                     let cur_y = egui::scroll_area::State::load(ctx, scroll_id)
-                        .map_or(0.0, |s| s.offset.y);
+                        .map_or(0.0, |s| s.clamped_offset().y);
                     let row_pitch = row_height + ui.spacing().item_spacing.y;
                     let viewport_h = ui.available_height();
                     if let Some(new_y) =
@@ -401,7 +404,7 @@ impl eframe::App for SearchApp {
                                 );
                             }
 
-                            ui.allocate_ui_at_rect(rect, |ui| {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
                                     let text_color = if is_selected {
@@ -459,11 +462,11 @@ impl eframe::App for SearchApp {
                             response.context_menu(|ui| {
                                 if ui.button("🚀 開く (Enter)").clicked() {
                                     let _ = crate::file_ops::open_path(&entry.path);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("🔍 エクスプローラーで表示").clicked() {
                                     crate::file_ops::reveal_path(&entry.path);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                                 if ui.button("📋 ファイルをコピー (Ctrl+C)").clicked() {
@@ -475,7 +478,7 @@ impl eframe::App for SearchApp {
                                         .map(|e| e.path.clone())
                                         .collect();
                                     drag_handler::copy_to_clipboard(paths);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("📝 フルパスをコピー (Ctrl+Shift+C)").clicked() {
                                     tab.selected_indices.insert(idx);
@@ -488,7 +491,7 @@ impl eframe::App for SearchApp {
                                         .map(|e| e.path.clone())
                                         .collect();
                                     ctx.copy_text(format_paths_for_copy(&paths, PathCopyKind::Full));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
                         });

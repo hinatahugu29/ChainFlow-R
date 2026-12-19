@@ -42,17 +42,22 @@ pub fn compute_minimap_wheel_scroll(
     (current_offset - wheel_y * 2.5).clamp(0.0, max_scroll)
 }
 
-pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: Option<usize>) {
+pub fn show_minimap(
+    app: &mut FilerApp,
+    ctx: &egui::Context,
+    root: &mut egui::Ui,
+    prev_hovered_lane: Option<usize>,
+) {
     let active_tab_idx = app.active_tab_idx;
 
-    let panel_frame = egui::Frame::side_top_panel(&ctx.style())
-        .inner_margin(egui::Margin::symmetric(4.0, 4.0));
+    let panel_frame = egui::Frame::side_top_panel(&ctx.global_style())
+        .inner_margin(egui::Margin::symmetric(4, 4));
 
-    egui::SidePanel::right("minimap")
+    egui::Panel::right("minimap")
         .resizable(false)
-        .exact_width(MINIMAP_PANEL_WIDTH)
+        .exact_size(MINIMAP_PANEL_WIDTH)
         .frame(panel_frame)
-        .show(ctx, |ui| {
+        .show(root, |ui| {
             let Some(active_tab) = app.tabs.get(active_tab_idx) else {
                 return;
             };
@@ -129,6 +134,7 @@ pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: 
                 ),
                 1.0_f32,
                 egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                egui::StrokeKind::Middle,
             );
 
             if map_resp.clicked() || map_resp.dragged() {
@@ -145,7 +151,7 @@ pub fn show_minimap(app: &mut FilerApp, ctx: &egui::Context, prev_hovered_lane: 
                     if i.smooth_scroll_delta.y != 0.0 {
                         i.smooth_scroll_delta.y
                     } else {
-                        i.raw_scroll_delta.y
+                        crate::shortcuts::raw_wheel_delta(i).y
                     }
                 });
                 if wheel_y != 0.0 {

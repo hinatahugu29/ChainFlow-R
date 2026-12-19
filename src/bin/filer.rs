@@ -28,10 +28,10 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             win_chrome::apply_dark_title_bar(cc);
             let mut visuals = eframe::egui::Visuals::dark();
-            visuals.window_rounding = 8.0.into();
+            visuals.window_corner_radius = 8.into();
             cc.egui_ctx.set_visuals(visuals);
 
-            Box::new(FilerApp::new_with_initial_path(cc, rt, initial_path))
+            Ok(Box::new(FilerApp::new_with_initial_path(cc, rt, initial_path)))
         }),
     )
 }

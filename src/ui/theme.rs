@@ -12,7 +12,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
         if let Ok(font_data) = std::fs::read(path) {
             fonts.font_data.insert(
                 "japanese_font".to_owned(),
-                egui::FontData::from_owned(font_data),
+                std::sync::Arc::new(egui::FontData::from_owned(font_data)),
             );
             fonts
                 .families
@@ -52,7 +52,7 @@ pub fn paint_dir_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32)
     let painter = ui.painter();
     let r = rect.shrink(2.0);
     painter.rect_filled(r, 1.0_f32, color.gamma_multiply(0.3));
-    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color));
+    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
     let tab_rect = egui::Rect::from_min_max(
         r.min,
         egui::pos2(r.min.x + r.width() * 0.4, r.min.y - 2.0),
@@ -63,7 +63,7 @@ pub fn paint_dir_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32)
 pub fn paint_file_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32) {
     let painter = ui.painter();
     let r = rect.shrink(3.0);
-    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color));
+    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
     painter.line_segment(
         [
             egui::pos2(r.max.x - 4.0, r.min.y),

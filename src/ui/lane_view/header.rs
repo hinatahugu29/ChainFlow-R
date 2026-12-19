@@ -95,9 +95,9 @@ pub fn show_lane_header(
 
         // アドレス欄の幅は「残り幅 − 星ボタン幅 − 間隔 − TextEdit の内側余白」で求める。
         // 概算で多めに取るとレーンが右へはみ出し、その分が後続レーンに累積してミニマップを覆ってしまう。
-        let addr_margin = egui::Margin::symmetric(4.0, 2.0);
+        let addr_margin = egui::Margin::symmetric(4, 2);
         let star_galley_w = egui::WidgetText::from(star_text.clone())
-            .into_galley(ui, Some(false), f32::INFINITY, egui::TextStyle::Button)
+            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
             .size()
             .x;
         let star_w = star_galley_w + ui.spacing().button_padding.x * 2.0;
@@ -200,7 +200,7 @@ pub fn show_section_header(
                     .strong()
                     .color(egui::Color32::LIGHT_BLUE),
             )
-            .truncate(true),
+            .truncate(),
         )
         .on_hover_text(title_str);
 
@@ -309,7 +309,7 @@ pub fn show_column_context_menu(
             if let Some(sec) = column.sections.first() {
                 actions.deferred_file_op = Some(FileOpAction::Paste(sec.path.clone()));
             }
-            ui.close_menu();
+            ui.close();
         }
         if let Some(sec) = column.sections.first() {
             ui.separator();
@@ -318,7 +318,7 @@ pub fn show_column_context_menu(
                     std::slice::from_ref(&sec.path),
                     PathCopyKind::Full,
                 ));
-                ui.close_menu();
+                ui.close();
             }
         }
     });

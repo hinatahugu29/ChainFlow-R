@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::app::FilerApp;
 use crate::types::{ClipboardAction, QuickAccessItem};
 
-pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
+pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui) {
     let mut qa_action: Option<PathBuf> = None;
     let mut fav_changed = false;
     let mut bucket_remove_idx: Option<usize> = None;
@@ -12,10 +12,10 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
     let mut bucket_transfer: Option<ClipboardAction> = None;
     let active_tab_idx = app.active_tab_idx;
 
-    egui::SidePanel::left("quick_access")
+    egui::Panel::left("quick_access")
         .resizable(true)
-        .default_width(200.0)
-        .show(ctx, |ui| {
+        .default_size(200.0)
+        .show(root, |ui| {
             let panel_rect = ui.max_rect();
             let pointer_pos = ctx.pointer_latest_pos();
             let pointer_in_panel = pointer_pos.is_some_and(|p| panel_rect.contains(p));
@@ -108,7 +108,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                     resp.context_menu(|ui| {
                         if ui.button("🗑 お気に入りから削除").clicked() {
                             fav_remove_idx = Some(i);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
 
@@ -267,7 +267,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context) {
                         resp.context_menu(|ui| {
                             if ui.button("🗑 BUCKET から外す").clicked() {
                                 bucket_remove_idx = Some(idx);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     }

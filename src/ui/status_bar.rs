@@ -78,16 +78,16 @@ pub fn compute_status_summary(app: &FilerApp) -> StatusSummary {
     }
 }
 
-pub fn show_status_bar(app: &FilerApp, ctx: &egui::Context) {
+pub fn show_status_bar(app: &FilerApp, root: &mut egui::Ui) {
     let summary = compute_status_summary(app);
     let bucket_count = app
         .tabs
         .get(app.active_tab_idx)
         .map_or(0, |t| t.bucket.len());
 
-    egui::TopBottomPanel::bottom("status_bar")
-        .exact_height(24.0)
-        .show(ctx, |ui| {
+    egui::Panel::bottom("status_bar")
+        .exact_size(24.0)
+        .show(root, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(egui::RichText::new(format!("{} 項目", summary.total_items)).small());
 
@@ -151,7 +151,7 @@ pub fn show_status_bar(app: &FilerApp, ctx: &egui::Context) {
                                     .small()
                                     .color(egui::Color32::from_rgb(120, 220, 150)),
                             );
-                            ctx.request_repaint_after(ttl - elapsed);
+                            ui.ctx().request_repaint_after(ttl - elapsed);
                         }
                     }
                 });

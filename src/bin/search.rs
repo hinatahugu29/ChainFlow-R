@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             win_chrome::apply_dark_title_bar(cc);
             setup_fonts(&cc.egui_ctx);
-            Box::new(SearchApp::new(initial_path))
+            Ok(Box::new(SearchApp::new(initial_path)))
         }),
     )
 }
