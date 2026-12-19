@@ -6,6 +6,7 @@ use chainflow_r::app::FilerApp;
 use chainflow_r::win_chrome;
 
 fn main() -> eframe::Result<()> {
+    chainflow_r::applog::install_panic_hook();
     let initial_path = std::env::args().nth(1).map(PathBuf::from);
     let rt = Runtime::new().expect("Failed to create worker runtime");
 

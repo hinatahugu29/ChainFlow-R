@@ -6,6 +6,7 @@ use chainflow_r::ui::theme::setup_fonts;
 use chainflow_r::win_chrome;
 
 fn main() -> eframe::Result<()> {
+    chainflow_r::applog::install_panic_hook();
     // 引数から開始パスを取得。なければカレントディレクトリ。
     let args: Vec<String> = std::env::args().collect();
     let initial_path = if args.len() > 1 {

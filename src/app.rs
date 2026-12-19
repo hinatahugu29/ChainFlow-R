@@ -1058,6 +1058,9 @@ impl FilerApp {
                         }
                     }
                     if !errors.is_empty() {
+                        for e in &errors {
+                            crate::applog::write("OPERROR", e);
+                        }
                         self.last_errors = errors;
                     }
                     if let Some(rec) = undo_record {

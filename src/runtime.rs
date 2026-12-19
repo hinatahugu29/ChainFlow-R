@@ -56,7 +56,7 @@ fn start_pool(name: &str, count: usize) -> std::io::Result<Sender<Job>> {
                 match job {
                     Ok(task) => {
                         if !run_catching(task) {
-                            eprintln!("バックグラウンド処理でパニックが発生しました（スレッドは継続）");
+                            crate::applog::error("バックグラウンド処理でパニックが発生しました（スレッドは継続）");
                         }
                     }
                     Err(_) => break,
@@ -89,7 +89,7 @@ impl Runtime {
         F: FnOnce() + Send + 'static,
     {
         if let Err(e) = self.local_tx.send(Box::new(f)) {
-            eprintln!("ワーカープールへジョブを投入できませんでした: {}", e);
+            crate::applog::error(&format!("ワーカープールへジョブを投入できませんでした: {}", e));
         }
     }
 
@@ -100,7 +100,7 @@ impl Runtime {
     {
         if crate::file_ops::is_network_path(path) {
             if let Err(e) = self.network_tx.send(Box::new(f)) {
-                eprintln!("ネットワーク用プールへジョブを投入できませんでした: {}", e);
+                crate::applog::error(&format!("ネットワーク用プールへジョブを投入できませんでした: {}", e));
             }
         } else {
             self.spawn_blocking(f);
@@ -124,7 +124,7 @@ impl Runtime {
             .spawn(job)
         {
             // OS がスレッドを作れないほど資源が枯渇している時のみ（ジョブは spawn に消費されて戻らない）
-            eprintln!("操作用スレッドを作成できませんでした: {}", e);
+            crate::applog::error(&format!("操作用スレッドを作成できませんでした: {}", e));
         }
     }
 }

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod applog;
 pub mod archive;
 pub mod dir_cache;
 pub mod dir_watcher;
