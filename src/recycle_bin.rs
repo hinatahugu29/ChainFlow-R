@@ -97,8 +97,18 @@ fn same_original_path(recorded: &Path, original: &Path) -> bool {
         || canonical_with_parent(recorded) == canonical_with_parent(original)
 }
 
-/// 元のパスに対応する最新の `($I, $R)` ペアをゴミ箱から探す
-fn find_recycled_item(original: &Path) -> Option<(PathBuf, PathBuf)> {
+/// 現在時刻を FILETIME 値（1601 年起点の 100ns 単位、UTC）で返す。`$I` の削除日時と比較できる
+pub fn filetime_now() -> u64 {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let since_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    WINDOWS_TO_UNIX_EPOCH_TICKS + (since_unix.as_nanos() / 100) as u64
+}
+
+/// 元のパスに対応する最新の `($I, $R)` ペアをゴミ箱から探す。
+/// `deleted_before` を指定すると、その時刻以前に削除されたものだけを対象にする。
+fn find_recycled_item(original: &Path, deleted_before: Option<u64>) -> Option<(PathBuf, PathBuf)> {
     let bin = drive_root(original)?.join("$Recycle.Bin");
     let mut best: Option<(u64, PathBuf, PathBuf)> = None;
     // 他ユーザーの SID フォルダは読めないので、読めるものだけを探す
@@ -117,6 +127,9 @@ fn find_recycled_item(original: &Path) -> Option<(PathBuf, PathBuf)> {
             let Some(info) = parse_info_file(&bytes) else {
                 continue;
             };
+            if deleted_before.is_some_and(|limit| info.deleted_at > limit) {
+                continue;
+            }
             if !same_original_path(&info.original_path, original) {
                 continue;
             }
@@ -134,13 +147,23 @@ fn find_recycled_item(original: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// ゴミ箱へ送った項目を元の場所へ戻す。元の場所に別の項目がある場合は上書きせず中止する。
 pub fn restore(original: &Path) -> Result<(), String> {
+    restore_impl(original, None)
+}
+
+/// `deleted_before`（FILETIME）以前にゴミ箱へ送られた項目だけを対象に復元する。
+/// 上書きで退避した元ファイルを戻す時に、その後同じパスからゴミ箱へ送られた物と取り違えないため。
+pub fn restore_deleted_before(original: &Path, deleted_before: u64) -> Result<(), String> {
+    restore_impl(original, Some(deleted_before))
+}
+
+fn restore_impl(original: &Path, deleted_before: Option<u64>) -> Result<(), String> {
     if std::fs::symlink_metadata(original).is_ok() {
         return Err(format!(
             "元の場所に同名の項目があるため復元を中止しました: {}",
             original.display()
         ));
     }
-    let (info_path, data_path) = find_recycled_item(original)
+    let (info_path, data_path) = find_recycled_item(original, deleted_before)
         .ok_or_else(|| format!("ゴミ箱に見つかりません: {}", original.display()))?;
     if let Some(parent) = original.parent() {
         std::fs::create_dir_all(parent)

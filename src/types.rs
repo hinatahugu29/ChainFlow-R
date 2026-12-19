@@ -314,6 +314,8 @@ pub enum AppMessage {
         /// `.lnk` の再解決を省略した列挙か（定期ポーリング用）。true の時は既知の解決結果を引き継ぐ
         keep_lnk_targets: bool,
     },
+    /// Undo の完了通知（`FileOperationFinished` の直後に送られる）
+    UndoCompleted { ok: bool },
     LnkTargetsResolved {
         lane_id: usize,
         dir_path: PathBuf,

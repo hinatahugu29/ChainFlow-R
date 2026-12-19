@@ -459,7 +459,8 @@ impl FilerApp {
     pub fn trigger_undo(&mut self) {
         if let Some(record) = self.undo_stack.pop() {
             undo::spawn_undo(&self.rt, self.tx.clone(), record);
-            self.show_toast("↩ 直前の操作を取り消しました");
+            // 結果は完了通知（UndoCompleted）を受けてから表示する
+            self.show_toast("↩ 取り消し中...");
         }
     }
 
@@ -979,6 +980,13 @@ impl FilerApp {
                         } else {
                             self.pending_lnk_open = Some((t, l, c, lnk));
                         }
+                    }
+                }
+                AppMessage::UndoCompleted { ok } => {
+                    if ok {
+                        self.show_toast("↩ 直前の操作を取り消しました");
+                    } else {
+                        self.show_toast("⚠ 取り消しに失敗した項目があります（詳細はエラー表示）");
                     }
                 }
                 AppMessage::PathKindResolved { path, is_dir } => {

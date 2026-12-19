@@ -395,16 +395,19 @@ fn collect_overwrite_victims(src: &Path, target: &Path, out: &mut Vec<PathBuf>) 
     }
 }
 
-/// 上書きされる既存項目を先にゴミ箱へ退避する（完全削除しないので後から復元できる）
-fn trash_overwrite_victims(src: &Path, target: &Path) -> Result<(), String> {
+/// 上書きされる既存項目を先にゴミ箱へ退避する（完全削除しないので後から復元できる）。
+/// 退避した項目のパスを返す。
+fn trash_overwrite_victims(src: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {
     let mut victims = Vec::new();
     collect_overwrite_victims(src, target, &mut victims);
     if victims.is_empty() {
-        return Ok(());
+        return Ok(victims);
     }
     // 退避対象の配下を監視していると退避（＝移動）が拒否されるため、監視を外してから行う
     let _pause = crate::dir_watcher::pause_watching();
-    move_to_trash(&victims).map_err(|e| format!("上書き対象をゴミ箱へ退避できませんでした: {}", e))
+    move_to_trash(&victims)
+        .map_err(|e| format!("上書き対象をゴミ箱へ退避できませんでした: {}", e))?;
+    Ok(victims)
 }
 
 /// 任意のターゲットパス（リネーム済み含む）へファイルまたはディレクトリをコピーする
@@ -433,6 +436,20 @@ pub fn move_to_exact_path_with_progress<F>(
 where
     F: FnMut(CopyEvent),
 {
+    move_to_exact_path_tracked(src, target, cancel_flag, on_item, &mut Vec::new())
+}
+
+/// 移動し、上書きのためゴミ箱へ退避した既存項目を `trashed` に記録する（Undo での復元用）
+pub(crate) fn move_to_exact_path_tracked<F>(
+    src: &Path,
+    target: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+    trashed: &mut Vec<PathBuf>,
+) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err(CANCELLED_MSG.to_string());
     }
@@ -454,7 +471,7 @@ where
         ));
     }
 
-    trash_overwrite_victims(src, target)?;
+    *trashed = trash_overwrite_victims(src, target)?;
     move_merge(src, target, cancel_flag, on_item)
 }
 
@@ -1024,6 +1041,20 @@ pub fn copy_to_exact_path_with_progress<F>(
 where
     F: FnMut(CopyEvent),
 {
+    copy_to_exact_path_tracked(src, target, cancel_flag, on_item, &mut Vec::new())
+}
+
+/// コピーし、上書きのためゴミ箱へ退避した既存項目を `trashed` に記録する（Undo での復元用）
+pub(crate) fn copy_to_exact_path_tracked<F>(
+    src: &Path,
+    target: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+    trashed: &mut Vec<PathBuf>,
+) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err("操作をキャンセルしました。".to_string());
     }
@@ -1040,7 +1071,7 @@ where
         ));
     }
 
-    trash_overwrite_victims(src, target)?;
+    *trashed = trash_overwrite_victims(src, target)?;
 
     if src.is_dir() {
         copy_dir_recursive_with_progress(src, target, cancel_flag, on_item)
@@ -1076,6 +1107,8 @@ pub fn spawn_planned_transfer(
         let mut succeeded_pairs = Vec::new();
         let mut undo_pairs = Vec::new();
         let mut created_copies = Vec::new();
+        // 上書きでゴミ箱へ退避し、Undo で元に戻せる既存項目
+        let mut overwritten = Vec::new();
 
         let _ = tx.send(AppMessage::FileOperationProgress {
             op_id,
@@ -1098,6 +1131,7 @@ pub fn spawn_planned_transfer(
             let target_existed = target.exists();
             // フォルダ同士のマージ移動は、取り消すと移動先に元からあった中身まで戻してしまうため Undo 対象外
             let is_merge = target_existed && is_real_dir(&src) && is_real_dir(&target);
+            let mut trashed = Vec::new();
             let res = {
                 let tx_prog = tx.clone();
                 let mut last_bytes_sent = std::time::Instant::now();
@@ -1132,31 +1166,43 @@ pub fn spawn_planned_transfer(
                     });
                 };
                 match action {
-                    ClipboardAction::Copy => copy_to_exact_path_with_progress(
+                    ClipboardAction::Copy => copy_to_exact_path_tracked(
                         &src,
                         &target,
                         &cancel_flag,
                         &mut on_item,
+                        &mut trashed,
                     ),
-                    ClipboardAction::Move => move_to_exact_path_with_progress(
+                    ClipboardAction::Move => move_to_exact_path_tracked(
                         &src,
                         &target,
                         &cancel_flag,
                         &mut on_item,
+                        &mut trashed,
                     ),
                 }
             };
+            // ネットワーク上はゴミ箱が無く完全削除になるため、戻せない
+            let restorable_overwrite =
+                !is_merge && !trashed.is_empty() && !is_network_path(&target);
             match res {
                 Ok(()) => match action {
                     ClipboardAction::Move => {
                         if !is_merge {
                             undo_pairs.push((src.clone(), target.clone()));
+                            if restorable_overwrite {
+                                overwritten.append(&mut trashed);
+                            }
                         }
                         succeeded_pairs.push((src, target));
                     }
                     ClipboardAction::Copy => {
                         if !target_existed {
                             created_copies.push(target);
+                        } else if restorable_overwrite {
+                            // 上書きコピー：取り消し時は複製をゴミ箱へ送り、退避した元を戻す
+                            created_copies.push(target);
+                            overwritten.append(&mut trashed);
                         }
                     }
                 },
@@ -1179,12 +1225,19 @@ pub fn spawn_planned_transfer(
             ClipboardAction::Copy => created_copies.clone(),
         };
 
+        // この時刻より後にゴミ箱へ入った物（Undo 自身が送る複製など）は、退避した元として扱わない
+        let overwritten = crate::undo::Overwritten {
+            paths: overwritten,
+            trashed_before: crate::recycle_bin::filetime_now(),
+        };
         let undo_record = match action {
             ClipboardAction::Move if !undo_pairs.is_empty() => Some(UndoRecord::Move {
                 pairs: undo_pairs,
+                overwritten,
             }),
             ClipboardAction::Copy if !created_copies.is_empty() => Some(UndoRecord::Copy {
                 created: created_copies,
+                overwritten,
             }),
             _ => None,
         };
