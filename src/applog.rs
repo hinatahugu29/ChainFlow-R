@@ -15,6 +15,10 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// ログファイルの場所（設定ファイルと同じフォルダ）
 pub fn log_path() -> PathBuf {
+    // テストは意図的にパニックさせるものがあるため、利用者の実際のログを汚さないよう一時フォルダへ書く
+    if cfg!(test) {
+        return std::env::temp_dir().join("chainflow_r_test_logs").join(LOG_FILE);
+    }
     crate::session::config_dir().join(LOG_FILE)
 }
 
