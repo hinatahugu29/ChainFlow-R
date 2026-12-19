@@ -3,7 +3,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
@@ -27,7 +27,18 @@ const PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 struct PauseShared {
     state: Mutex<PauseState>,
     cv: Condvar,
-    cmd_tx: Sender<WatcherCmd>,
+    /// 監視スレッドへの送信口。`DirWatcher` の破棄時に外し、スレッドが終了できるようにする
+    cmd_tx: Mutex<Option<Sender<WatcherCmd>>>,
+}
+
+impl PauseShared {
+    fn wake(&self) {
+        if let Ok(tx) = self.cmd_tx.lock() {
+            if let Some(tx) = tx.as_ref() {
+                let _ = tx.send(WatcherCmd::Wake);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,20 +49,21 @@ struct PauseState {
     released: bool,
 }
 
-static PAUSE: Mutex<Option<Arc<PauseShared>>> = Mutex::new(None);
+/// 生きている全ウォッチャー（ファイラ本体のほか、テスト等で複数作られることがある）
+static PAUSE: Mutex<Vec<Weak<PauseShared>>> = Mutex::new(Vec::new());
 
 /// 監視の一時停止を解除するガード（drop で再開）
 pub struct PauseGuard {
-    shared: Option<Arc<PauseShared>>,
+    shared: Vec<Arc<PauseShared>>,
 }
 
 impl Drop for PauseGuard {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
+        for shared in self.shared.drain(..) {
             if let Ok(mut st) = shared.state.lock() {
                 st.count = st.count.saturating_sub(1);
             }
-            let _ = shared.cmd_tx.send(WatcherCmd::Wake);
+            shared.wake();
         }
     }
 }
@@ -59,17 +71,29 @@ impl Drop for PauseGuard {
 /// フォルダ監視を一時停止し、監視ハンドルが解放されるまで（最大 2 秒）待つ。
 /// 戻り値のガードを drop すると監視が再開される。ワーカースレッドから呼ぶこと。
 pub fn pause_watching() -> PauseGuard {
-    let shared = PAUSE.lock().ok().and_then(|g| g.clone());
-    let Some(shared) = shared else {
-        return PauseGuard { shared: None };
+    let all: Vec<Arc<PauseShared>> = match PAUSE.lock() {
+        Ok(mut list) => {
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        }
+        Err(_) => Vec::new(),
     };
-    {
+    let mut guard = PauseGuard { shared: Vec::new() };
+    // 先に全ウォッチャーへ停止を指示してから、まとめて解放を待つ
+    for shared in all {
+        if let Ok(mut st) = shared.state.lock() {
+            st.count += 1;
+        } else {
+            continue;
+        }
+        shared.wake();
+        guard.shared.push(shared);
+    }
+    let deadline = Instant::now() + PAUSE_ACK_TIMEOUT;
+    for shared in &guard.shared {
         let Ok(mut st) = shared.state.lock() else {
-            return PauseGuard { shared: None };
+            continue;
         };
-        st.count += 1;
-        let _ = shared.cmd_tx.send(WatcherCmd::Wake);
-        let deadline = Instant::now() + PAUSE_ACK_TIMEOUT;
         while !st.released {
             let now = Instant::now();
             if now >= deadline {
@@ -81,9 +105,7 @@ pub fn pause_watching() -> PauseGuard {
             }
         }
     }
-    PauseGuard {
-        shared: Some(shared),
-    }
+    guard
 }
 
 /// 現在開いているフォルダのみを非再帰で監視し、300ms デバウンス付きで変更通知を返すウォッチャー。
@@ -91,10 +113,21 @@ pub fn pause_watching() -> PauseGuard {
 /// SMB 遅延や切断中 NAS でも UI スレッドを一切ブロックしない。
 pub struct DirWatcher {
     cmd_tx: Option<Sender<WatcherCmd>>,
+    pause: Arc<PauseShared>,
     rx: Receiver<PathBuf>,
     desired: HashSet<PathBuf>,
     /// 変更待ちのフォルダ → (最初のイベント時刻, 最後のイベント時刻)
     pending: HashMap<PathBuf, (Instant, Instant)>,
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        // 送信口をすべて閉じると監視スレッドの受信が終わり、スレッドと監視ハンドルが片付く
+        if let Ok(mut tx) = self.pause.cmd_tx.lock() {
+            *tx = None;
+        }
+        self.cmd_tx = None;
+    }
 }
 
 impl DirWatcher {
@@ -104,7 +137,7 @@ impl DirWatcher {
         let pause_shared = Arc::new(PauseShared {
             state: Mutex::new(PauseState::default()),
             cv: Condvar::new(),
-            cmd_tx: cmd_tx.clone(),
+            cmd_tx: Mutex::new(Some(cmd_tx.clone())),
         });
         let thread_pause = pause_shared.clone();
 
@@ -184,7 +217,7 @@ impl DirWatcher {
                     for dir in &latest_desired {
                         // 張り直し中に一時停止要求が来たら、ハンドルを増やさず次のループで解放する
                         if is_paused(&thread_pause) {
-                            let _ = thread_pause.cmd_tx.send(WatcherCmd::Wake);
+                            thread_pause.wake();
                             break;
                         }
                         if !watched.contains(dir) && !failed.contains(dir) {
@@ -200,13 +233,15 @@ impl DirWatcher {
             .is_ok();
 
         if spawned {
-            if let Ok(mut g) = PAUSE.lock() {
-                *g = Some(pause_shared);
+            if let Ok(mut list) = PAUSE.lock() {
+                list.retain(|w| w.strong_count() > 0);
+                list.push(Arc::downgrade(&pause_shared));
             }
         }
 
         Self {
             cmd_tx: spawned.then_some(cmd_tx),
+            pause: pause_shared,
             rx: event_rx,
             desired: HashSet::new(),
             pending: HashMap::new(),
@@ -300,6 +335,11 @@ mod tests {
         let (_tx, rx) = channel();
         let mut dw = DirWatcher {
             cmd_tx: None,
+            pause: Arc::new(PauseShared {
+                state: Mutex::new(PauseState::default()),
+                cv: Condvar::new(),
+                cmd_tx: Mutex::new(None),
+            }),
             rx,
             desired: HashSet::from([PathBuf::from(r"C:\Users\Test\Desktop")]),
             pending: HashMap::new(),
@@ -322,6 +362,34 @@ mod tests {
 
     /// 子フォルダの監視中は親フォルダをリネームできず、一時停止すればできることを確認する
     #[cfg(windows)]
+    #[test]
+    fn reports_a_change_in_a_watched_dir() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_watch_event_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dw = DirWatcher::new(egui::Context::default());
+        dw.sync_watched_dirs(&HashSet::from([dir.clone()]));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut n = 0;
+        let found = loop {
+            // 監視の開始を待たずに書いた変更は届かないことがあるので、届くまで書き直す
+            std::fs::write(dir.join(format!("f{}.txt", n)), b"x").unwrap();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(300));
+            let (changed, _) = dw.poll_changed_dirs();
+            if changed.iter().any(|p| p == &dir) {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+        };
+        drop(dw);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found, "a write in the watched dir should be reported");
+    }
+
     #[test]
     fn pause_releases_handles_so_parent_can_be_renamed() {
         let root = std::env::temp_dir().join(format!("chainflow_r_watch_pause_{}", std::process::id()));
@@ -392,6 +460,11 @@ mod tests {
         let (_tx, rx) = channel();
         let mut dw = DirWatcher {
             cmd_tx: None,
+            pause: Arc::new(PauseShared {
+                state: Mutex::new(PauseState::default()),
+                cv: Condvar::new(),
+                cmd_tx: Mutex::new(None),
+            }),
             rx,
             desired: HashSet::new(),
             pending: HashMap::new(),
