@@ -556,12 +556,148 @@ fn sheet_from_range(name: String, range: &calamine::Range<Data>) -> SheetPreview
     }
 }
 
+/// 行単位で読めない形式（xls / xlsb / ods）はシート全体をメモリへ展開するため、この大きさを超えたら読まない
+const MAX_NON_STREAMING_EXCEL_BYTES: u64 = 40 * 1024 * 1024;
+
+type Workbook = calamine::Sheets<std::io::BufReader<std::fs::File>>;
+
+/// ブックを開く。行単位で読めない形式で大きすぎる場合は、読み込まずにエラーを返す
+fn open_excel_workbook(path: &Path) -> Result<Workbook, String> {
+    let streamable = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm"));
+    if !streamable {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_NON_STREAMING_EXCEL_BYTES {
+                return Err(format!(
+                    "ファイルが大きいためプレビューを省略しました（{:.0} MB）。",
+                    meta.len() as f64 / 1024.0 / 1024.0
+                ));
+            }
+        }
+    }
+    open_workbook_auto(path).map_err(|e| format!("Excel 読み込み失敗: {}", e))
+}
+
+/// 1 シート分のプレビューを作る。xlsx / xlsm はセルを先頭から順に読み、表示する行数に達したら
+/// 打ち切る（巨大なシートでも全体をメモリへ展開しない）。それ以外の形式はシート全体を読む。
+fn load_sheet_preview(workbook: &mut Workbook, name: &str) -> Result<SheetPreview, String> {
+    if let calamine::Sheets::Xlsx(xlsx) = workbook {
+        let mut reader = xlsx
+            .worksheet_cells_reader(name)
+            .map_err(|e| format!("シート「{}」を読み込めません: {}", name, e))?;
+        let dims = reader.dimensions();
+        let mut grid = StreamingGrid::new(dims.start, dims.end);
+        while let Some(cell) = reader
+            .next_cell()
+            .map_err(|e| format!("シート「{}」を読み込めません: {}", name, e))?
+        {
+            let value: Data = cell.get_value().clone().into();
+            if !grid.push(cell.get_position(), &value) {
+                break;
+            }
+        }
+        return Ok(grid.into_sheet(name.to_string()));
+    }
+    let range = workbook
+        .worksheet_range(name)
+        .map_err(|e| format!("シート「{}」を読み込めません: {}", name, e))?;
+    Ok(sheet_from_range(name.to_string(), &range))
+}
+
+/// 行順に届くセルから、先頭 `MAX_TABLE_ROWS` 行 × `MAX_TABLE_COLS` 列の表を組み立てる
+struct StreamingGrid {
+    /// シートの使用範囲（`<dimension>` 要素。書き出したアプリによっては無い）
+    declared: Option<((u32, u32), (u32, u32))>,
+    origin: Option<(u32, u32)>,
+    rows: Vec<Vec<String>>,
+    max_row_seen: u32,
+    max_col_seen: u32,
+}
+
+impl StreamingGrid {
+    fn new(start: (u32, u32), end: (u32, u32)) -> Self {
+        let declared = (end.0 > start.0 || end.1 > start.1 || start != (0, 0)).then_some((start, end));
+        Self {
+            declared,
+            origin: declared.map(|(s, _)| s),
+            rows: Vec::new(),
+            max_row_seen: 0,
+            max_col_seen: 0,
+        }
+    }
+
+    /// セルを追加する。表示行数を超えたら `false`（読み込み終了）
+    fn push(&mut self, (row, col): (u32, u32), value: &Data) -> bool {
+        if matches!(value, Data::Empty) {
+            return true;
+        }
+        // 使用範囲が不明な時は、最初の値の行と列 0 を起点にする
+        let origin = *self.origin.get_or_insert((row, 0));
+        if row < origin.0 || col < origin.1 {
+            return true;
+        }
+        let r = (row - origin.0) as usize;
+        let c = (col - origin.1) as usize;
+        if r >= MAX_TABLE_ROWS {
+            return false;
+        }
+        self.max_row_seen = self.max_row_seen.max(row);
+        self.max_col_seen = self.max_col_seen.max(col);
+        if c >= MAX_TABLE_COLS {
+            return true;
+        }
+        while self.rows.len() <= r {
+            self.rows.push(Vec::new());
+        }
+        let line = &mut self.rows[r];
+        while line.len() < c {
+            line.push(String::new());
+        }
+        line.push(format_excel_cell(value));
+        true
+    }
+
+    fn into_sheet(self, name: String) -> SheetPreview {
+        let (total_rows, total_cols) = match (self.declared, self.origin) {
+            (Some((start, end)), _) => (
+                (end.0 - start.0) as usize + 1,
+                (end.1 - start.1) as usize + 1,
+            ),
+            // 使用範囲が不明で途中で打ち切った場合、総数は分からないので読めた範囲を示す
+            (None, Some(origin)) if !self.rows.is_empty() => (
+                (self.max_row_seen - origin.0) as usize + 1,
+                (self.max_col_seen - origin.1) as usize + 1,
+            ),
+            _ => (0, 0),
+        };
+        // 列数を揃える（表描画が行ごとの長さ違いで崩れないように）
+        let width = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let rows = self
+            .rows
+            .into_iter()
+            .map(|mut r| {
+                r.resize(width, String::new());
+                r
+            })
+            .collect();
+        SheetPreview {
+            name,
+            rows,
+            total_rows,
+            total_cols,
+            loaded: true,
+        }
+    }
+}
+
 /// Excel のプレビュー。シートを丸ごと読むと巨大なブックでメモリと時間を使うため、
 /// 最初に読めたシートだけを読み込み、残りは名前だけ持っておいてタブ選択時に読み込む。
 pub fn read_excel_preview(path: &Path) -> PreviewContent {
-    let mut workbook = match open_workbook_auto(path) {
+    let mut workbook = match open_excel_workbook(path) {
         Ok(wb) => wb,
-        Err(e) => return PreviewContent::Error(format!("Excel 読み込み失敗: {}", e)),
+        Err(e) => return PreviewContent::Error(e),
     };
 
     let sheet_names: Vec<String> = workbook
@@ -575,9 +711,9 @@ pub fn read_excel_preview(path: &Path) -> PreviewContent {
     for name in sheet_names {
         if active_sheet.is_none() {
             // 先頭から順に、実際に読めた最初のシートを表示対象にする（グラフシート等は読めない）
-            if let Ok(range) = workbook.worksheet_range(&name) {
+            if let Ok(sheet) = load_sheet_preview(&mut workbook, &name) {
                 active_sheet = Some(sheets.len());
-                sheets.push(sheet_from_range(name, &range));
+                sheets.push(sheet);
                 continue;
             }
         }
@@ -601,12 +737,8 @@ pub fn read_excel_preview(path: &Path) -> PreviewContent {
 
 /// 指定した 1 シートだけを読み込む（タブ切り替え時の遅延読み込み用）
 pub fn read_excel_sheet(path: &Path, name: &str) -> Result<SheetPreview, String> {
-    let mut workbook =
-        open_workbook_auto(path).map_err(|e| format!("Excel 読み込み失敗: {}", e))?;
-    let range = workbook
-        .worksheet_range(name)
-        .map_err(|e| format!("シート「{}」を読み込めません: {}", name, e))?;
-    Ok(sheet_from_range(name.to_string(), &range))
+    let mut workbook = open_excel_workbook(path)?;
+    load_sheet_preview(&mut workbook, name)
 }
 
 /// `.docx` の `word/document.xml` から段落テキストを抜粋する
@@ -845,6 +977,58 @@ mod tests {
         put("xl/workbook.xml", wb);
         put("xl/_rels/workbook.xml.rels", rels);
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn huge_xlsx_sheet_is_read_only_up_to_the_preview_rows() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_xlsx_big_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.xlsx");
+        let values: Vec<String> = (0..60_000).map(|i| format!("v{}", i)).collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        write_test_xlsx(&path, &[("data", &refs)]);
+
+        match read_excel_preview(&path) {
+            PreviewContent::Table { sheets, .. } => {
+                assert_eq!(sheets[0].rows.len(), MAX_TABLE_ROWS);
+                assert_eq!(sheets[0].rows[0], vec!["v0".to_string()]);
+                assert_eq!(sheets[0].rows[MAX_TABLE_ROWS - 1], vec![format!("v{}", MAX_TABLE_ROWS - 1)]);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_grid_uses_declared_range_and_pads_gaps() {
+        // <dimension ref="B2:F100000"> 相当
+        let mut g = StreamingGrid::new((1, 1), (99_999, 5));
+        assert!(g.push((1, 1), &Data::String("h1".into())));
+        assert!(g.push((1, 3), &Data::String("h3".into())));
+        assert!(g.push((3, 2), &Data::Int(7)));
+        assert!(!g.push((1 + MAX_TABLE_ROWS as u32, 1), &Data::Int(1)), "stops past preview rows");
+        let sheet = g.into_sheet("s".into());
+        assert_eq!(sheet.total_rows, 99_999);
+        assert_eq!(sheet.total_cols, 5);
+        assert_eq!(sheet.rows[0], vec!["h1".to_string(), String::new(), "h3".to_string()]);
+        assert_eq!(sheet.rows[1], vec![String::new(); 3]);
+        assert_eq!(sheet.rows[2], vec![String::new(), "7".to_string(), String::new()]);
+    }
+
+    #[test]
+    fn oversized_non_streaming_workbook_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("chainflow_r_xls_big_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.xls");
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_NON_STREAMING_EXCEL_BYTES + 1)
+            .unwrap();
+        match read_excel_preview(&path) {
+            PreviewContent::Error(msg) => assert!(msg.contains("大きい"), "{}", msg),
+            other => panic!("unexpected: {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
