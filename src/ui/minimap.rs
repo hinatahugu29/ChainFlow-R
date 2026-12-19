@@ -72,19 +72,18 @@ pub fn show_minimap(
             // 未計測、またはレーン追加直後で実測値がレーン高さの合計に満たない場合は概算値で代用する。
             let lane_count = active_tab.lanes.len().max(1) as f32;
             let lanes_sum: f32 = active_tab.lanes.iter().map(|l| l.height).sum();
-            let (content_h, lane_extra) = if active_tab.content_height >= lanes_sum
-                && active_tab.content_height > 0.0
-            {
-                (
-                    active_tab.content_height,
-                    (active_tab.content_height - lanes_sum) / lane_count,
-                )
-            } else {
-                (
-                    lanes_sum + FALLBACK_LANE_EXTRA_HEIGHT * lane_count,
-                    FALLBACK_LANE_EXTRA_HEIGHT,
-                )
-            };
+            let (content_h, lane_extra) =
+                if active_tab.content_height >= lanes_sum && active_tab.content_height > 0.0 {
+                    (
+                        active_tab.content_height,
+                        (active_tab.content_height - lanes_sum) / lane_count,
+                    )
+                } else {
+                    (
+                        lanes_sum + FALLBACK_LANE_EXTRA_HEIGHT * lane_count,
+                        FALLBACK_LANE_EXTRA_HEIGHT,
+                    )
+                };
             let viewport_h = if active_tab.viewport_height > 0.0 {
                 active_tab.viewport_height
             } else {
@@ -187,7 +186,10 @@ mod tests {
         // 中身1500・表示領域600・ミニマップ500 → 有効範囲は [0, 900]
         let s = minimap_scale(500.0, 1500.0);
         assert_eq!(compute_minimap_scroll_offset(0.0, s, 1500.0, 600.0), 0.0);
-        assert_eq!(compute_minimap_scroll_offset(500.0, s, 1500.0, 600.0), 900.0);
+        assert_eq!(
+            compute_minimap_scroll_offset(500.0, s, 1500.0, 600.0),
+            900.0
+        );
         // 中央付近クリック: 750 を中心に表示 → 750 - 300 = 450
         let mid = compute_minimap_scroll_offset(250.0, s, 1500.0, 600.0);
         assert!((mid - 450.0).abs() < 0.01);
@@ -196,10 +198,16 @@ mod tests {
     #[test]
     fn minimap_wheel_scroll_moves_and_clamps() {
         // 下スクロール（wheel_y < 0）でオフセット増加
-        assert_eq!(compute_minimap_wheel_scroll(0.0, -40.0, 1500.0, 600.0), 100.0);
+        assert_eq!(
+            compute_minimap_wheel_scroll(0.0, -40.0, 1500.0, 600.0),
+            100.0
+        );
         // 上スクロール（wheel_y > 0）で 0 未満にならない
         assert_eq!(compute_minimap_wheel_scroll(50.0, 40.0, 1500.0, 600.0), 0.0);
         // 上限（900）を超えない
-        assert_eq!(compute_minimap_wheel_scroll(850.0, -100.0, 1500.0, 600.0), 900.0);
+        assert_eq!(
+            compute_minimap_wheel_scroll(850.0, -100.0, 1500.0, 600.0),
+            900.0
+        );
     }
 }

@@ -31,7 +31,8 @@ pub fn parse_info_file(bytes: &[u8]) -> Option<RecycleInfo> {
         2 => {
             let len = bytes
                 .get(24..28)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))? as usize;
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))?
+                as usize;
             (28usize, len)
         }
         _ => return None,
@@ -87,7 +88,9 @@ fn canonical_with_parent(p: &Path) -> String {
 /// まずファイル名だけを比べ、一致した時だけ親フォルダを正規化して比べる
 fn same_original_path(recorded: &Path, original: &Path) -> bool {
     let name_eq = match (recorded.file_name(), original.file_name()) {
-        (Some(a), Some(b)) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+        (Some(a), Some(b)) => {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
         _ => false,
     };
     if !name_eq {
@@ -228,8 +231,14 @@ mod tests {
 
     #[test]
     fn drive_root_handles_prefixes() {
-        assert_eq!(drive_root(Path::new(r"c:\a\b")), Some(PathBuf::from(r"c:\")));
-        assert_eq!(drive_root(Path::new(r"\\?\D:\x")), Some(PathBuf::from(r"D:\")));
+        assert_eq!(
+            drive_root(Path::new(r"c:\a\b")),
+            Some(PathBuf::from(r"c:\"))
+        );
+        assert_eq!(
+            drive_root(Path::new(r"\\?\D:\x")),
+            Some(PathBuf::from(r"D:\"))
+        );
         assert_eq!(drive_root(Path::new(r"\\server\share\x")), None);
     }
 
@@ -267,7 +276,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut buf = vec![0u16; 1024];
         let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
         let short_root = if len > 0 && len < buf.len() {
@@ -281,7 +294,10 @@ mod tests {
         crate::file_ops::move_to_trash(std::slice::from_ref(&f_short)).unwrap();
 
         restore(&f_short).expect("restore via short-name path");
-        assert_eq!(std::fs::read_to_string(root.join("short_name_restore.txt")).unwrap(), "short");
+        assert_eq!(
+            std::fs::read_to_string(root.join("short_name_restore.txt")).unwrap(),
+            "short"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

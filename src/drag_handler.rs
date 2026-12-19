@@ -1,3 +1,4 @@
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::*;
@@ -7,11 +8,10 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
 };
-use windows::Win32::System::Ole::*;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
-use std::os::windows::ffi::OsStrExt;
 
 // implement マクロが内部で windows_core を参照するため、エイリアスを設定
 extern crate windows_core;
@@ -88,7 +88,7 @@ impl IDataObject_Impl for DataObject_Impl {
                 u: STGMEDIUM_0 { hGlobal: h_mem },
                 pUnkForRelease: std::mem::ManuallyDrop::new(None),
             };
-            
+
             Ok(medium)
         }
     }
@@ -108,24 +108,42 @@ impl IDataObject_Impl for DataObject_Impl {
         }
     }
 
-    fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, _pformatetcout: *mut FORMATETC) -> HRESULT {
+    fn GetCanonicalFormatEtc(
+        &self,
+        _pformatectin: *const FORMATETC,
+        _pformatetcout: *mut FORMATETC,
+    ) -> HRESULT {
         E_NOTIMPL
     }
 
-    fn SetData(&self, _pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: BOOL) -> Result<()> {
+    fn SetData(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *const STGMEDIUM,
+        _frelease: BOOL,
+    ) -> Result<()> {
         Err(Error::from(E_NOTIMPL))
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> Result<IEnumFORMATETC> {
-        if dwdirection == 1 { // DATADIR_GET
-            let enum_format: IEnumFORMATETC = FormatEnumerator { index: AtomicU32::new(0) }.into();
+        if dwdirection == 1 {
+            // DATADIR_GET
+            let enum_format: IEnumFORMATETC = FormatEnumerator {
+                index: AtomicU32::new(0),
+            }
+            .into();
             Ok(enum_format)
         } else {
             Err(Error::from(E_NOTIMPL))
         }
     }
 
-    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Ref<IAdviseSink>) -> Result<u32> {
+    fn DAdvise(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _advf: u32,
+        _padvsink: Ref<IAdviseSink>,
+    ) -> Result<u32> {
         Err(Error::from(E_NOTIMPL))
     }
 
@@ -147,8 +165,10 @@ struct FormatEnumerator {
 impl IEnumFORMATETC_Impl for FormatEnumerator_Impl {
     fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
         unsafe {
-            if celt == 0 || rgelt.is_null() { return E_INVALIDARG; }
-            
+            if celt == 0 || rgelt.is_null() {
+                return E_INVALIDARG;
+            }
+
             let formats = [CF_HDROP_ID, preferred_drop_effect_format()];
             let mut fetched = 0u32;
             while fetched < celt {
@@ -170,15 +190,23 @@ impl IEnumFORMATETC_Impl for FormatEnumerator_Impl {
             if !pceltfetched.is_null() {
                 *pceltfetched = fetched;
             }
-            
-            if fetched == celt { S_OK } else { S_FALSE }
+
+            if fetched == celt {
+                S_OK
+            } else {
+                S_FALSE
+            }
         }
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {
         let new_index = self.index.load(Ordering::Relaxed).saturating_add(celt);
         self.index.store(new_index, Ordering::Relaxed);
-        if new_index <= 2 { Ok(()) } else { Err(Error::from(S_FALSE)) }
+        if new_index <= 2 {
+            Ok(())
+        } else {
+            Err(Error::from(S_FALSE))
+        }
     }
 
     fn Reset(&self) -> Result<()> {
@@ -187,7 +215,10 @@ impl IEnumFORMATETC_Impl for FormatEnumerator_Impl {
     }
 
     fn Clone(&self) -> Result<IEnumFORMATETC> {
-        let clone: IEnumFORMATETC = FormatEnumerator { index: AtomicU32::new(self.index.load(Ordering::Relaxed)) }.into();
+        let clone: IEnumFORMATETC = FormatEnumerator {
+            index: AtomicU32::new(self.index.load(Ordering::Relaxed)),
+        }
+        .into();
         Ok(clone)
     }
 }
@@ -215,7 +246,9 @@ impl IDropSource_Impl for DropSource_Impl {
 /// 指定したパス群の外部へのドラッグ＆ドロップを開始する。
 /// `allow_move` が `false` の場合は安全のため常にコピー（`DROPEFFECT_COPY`）のみを許可する。
 pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
-    if paths.is_empty() { return; }
+    if paths.is_empty() {
+        return;
+    }
 
     // OLEを初期化（DnDに必須）
     let _ = unsafe { OleInitialize(None) };
@@ -234,12 +267,7 @@ pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
 
     unsafe {
         let mut _effect = DROPEFFECT::default();
-        let _ = DoDragDrop(
-            &data_object,
-            &drop_source,
-            allowed,
-            &mut _effect,
-        );
+        let _ = DoDragDrop(&data_object, &drop_source, allowed, &mut _effect);
     }
 }
 
@@ -250,12 +278,18 @@ pub fn copy_to_clipboard(paths: Vec<PathBuf>) {
 
 /// パス群を OS のクリップボードへ載せる。`is_cut` のときはエクスプローラーにも「切り取り」として伝わる
 pub fn set_clipboard_files(paths: Vec<PathBuf>, is_cut: bool) {
-    if paths.is_empty() { return; }
+    if paths.is_empty() {
+        return;
+    }
 
     // OLEを初期化
     let _ = unsafe { OleInitialize(None) };
 
-    let drop_effect = if is_cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+    let drop_effect = if is_cut {
+        DROPEFFECT_MOVE.0
+    } else {
+        DROPEFFECT_COPY.0
+    };
     let data_object: IDataObject = DataObject { paths, drop_effect }.into();
 
     unsafe {
@@ -342,7 +376,9 @@ pub fn clipboard_sequence() -> u32 {
 pub fn poll_ctrl_v(was_down: &mut bool) -> bool {
     const VK_CONTROL: i32 = 0x11;
     const VK_V: i32 = 0x56;
-    let is_down = |vk: i32| unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+    let is_down = |vk: i32| unsafe {
+        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    };
     let down = is_down(VK_CONTROL) && is_down(VK_V);
     let pressed = down && !*was_down;
     *was_down = down;
@@ -385,7 +421,11 @@ mod tests {
         unsafe {
             // 対応形式の列挙
             let en = obj.EnumFormatEtc(1).unwrap();
-            let mut got = [FORMATETC::default(), FORMATETC::default(), FORMATETC::default()];
+            let mut got = [
+                FORMATETC::default(),
+                FORMATETC::default(),
+                FORMATETC::default(),
+            ];
             let mut fetched = 0u32;
             assert_eq!(en.Next(&mut got, Some(&mut fetched)), S_FALSE);
             assert_eq!(fetched, 2);
@@ -429,7 +469,10 @@ mod tests {
     #[test]
     #[ignore]
     fn clipboard_roundtrip_preserves_paths_and_cut_flag() {
-        let paths = vec![PathBuf::from(r"C:\Windows\notepad.exe"), PathBuf::from(r"C:\Windows\win.ini")];
+        let paths = vec![
+            PathBuf::from(r"C:\Windows\notepad.exe"),
+            PathBuf::from(r"C:\Windows\win.ini"),
+        ];
 
         set_clipboard_files(paths.clone(), true);
         assert!(clipboard_has_files());

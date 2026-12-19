@@ -480,7 +480,8 @@ impl eframe::App for SearchApp {
                                     drag_handler::copy_to_clipboard(paths);
                                     ui.close();
                                 }
-                                if ui.button("📝 フルパスをコピー (Ctrl+Shift+C)").clicked() {
+                                if ui.button("📝 フルパスをコピー (Ctrl+Shift+C)").clicked()
+                                {
                                     tab.selected_indices.insert(idx);
                                     let mut indices: Vec<usize> =
                                         tab.selected_indices.iter().copied().collect();
@@ -490,7 +491,10 @@ impl eframe::App for SearchApp {
                                         .filter_map(|i| tab.filtered_results.get(i))
                                         .map(|e| e.path.clone())
                                         .collect();
-                                    ctx.copy_text(format_paths_for_copy(&paths, PathCopyKind::Full));
+                                    ctx.copy_text(format_paths_for_copy(
+                                        &paths,
+                                        PathCopyKind::Full,
+                                    ));
                                     ui.close();
                                 }
                             });

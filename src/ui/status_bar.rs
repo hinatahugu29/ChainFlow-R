@@ -25,7 +25,9 @@ pub fn compute_status_summary(app: &FilerApp) -> StatusSummary {
         .active_lane_idx
         .zip(app.active_col_idx)
         .unwrap_or_else(|| {
-            let l = tab.last_active_lane_idx.min(tab.lanes.len().saturating_sub(1));
+            let l = tab
+                .last_active_lane_idx
+                .min(tab.lanes.len().saturating_sub(1));
             (l, 0)
         });
 

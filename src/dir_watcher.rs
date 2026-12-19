@@ -364,7 +364,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reports_a_change_in_a_watched_dir() {
-        let dir = std::env::temp_dir().join(format!("chainflow_r_watch_event_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("chainflow_r_watch_event_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut dw = DirWatcher::new(egui::Context::default());
@@ -392,7 +393,8 @@ mod tests {
 
     #[test]
     fn pause_releases_handles_so_parent_can_be_renamed() {
-        let root = std::env::temp_dir().join(format!("chainflow_r_watch_pause_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("chainflow_r_watch_pause_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let parent = root.join("A");
         let child = parent.join("B");
@@ -412,7 +414,10 @@ mod tests {
             }
             std::fs::rename(&renamed, &parent).unwrap();
         }
-        assert!(blocked, "watching the child should block renaming the parent");
+        assert!(
+            blocked,
+            "watching the child should block renaming the parent"
+        );
 
         {
             let _guard = pause_watching();
@@ -430,7 +435,10 @@ mod tests {
             }
             std::fs::rename(&renamed, &parent).unwrap();
         }
-        assert!(blocked_again, "watching should resume after the guard is dropped");
+        assert!(
+            blocked_again,
+            "watching should resume after the guard is dropped"
+        );
 
         dw.sync_watched_dirs(&HashSet::new());
         drop(dw);

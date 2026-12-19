@@ -36,7 +36,10 @@ pub fn show_lane_header(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("Lane #{}", lane.id + 1)).weak());
         if ui
-            .add_enabled(!lane.history_back.is_empty(), egui::Button::new("◀").small())
+            .add_enabled(
+                !lane.history_back.is_empty(),
+                egui::Button::new("◀").small(),
+            )
             .on_hover_text("戻る (Alt+←)")
             .clicked()
         {
@@ -52,7 +55,11 @@ pub fn show_lane_header(
         {
             events.history_nav = Some((lane_idx, false));
         }
-        if ui.small_button("🔄").on_hover_text("このレーンを更新").clicked() {
+        if ui
+            .small_button("🔄")
+            .on_hover_text("このレーンを更新")
+            .clicked()
+        {
             events.refresh_lane = true;
         }
 
@@ -65,7 +72,10 @@ pub fn show_lane_header(
         let target_col_for_addr = if prev_hovered_lane == Some(lane_idx) {
             prev_hovered_col
                 .filter(|&c| c < lane.columns.len())
-                .or_else(|| lane.last_hovered_col_idx.filter(|&c| c < lane.columns.len()))
+                .or_else(|| {
+                    lane.last_hovered_col_idx
+                        .filter(|&c| c < lane.columns.len())
+                })
         } else {
             lane.last_hovered_col_idx
                 .filter(|&c| c < lane.columns.len())
@@ -97,7 +107,12 @@ pub fn show_lane_header(
         // 概算で多めに取るとレーンが右へはみ出し、その分が後続レーンに累積してミニマップを覆ってしまう。
         let addr_margin = egui::Margin::symmetric(4, 2);
         let star_galley_w = egui::WidgetText::from(star_text.clone())
-            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
             .size()
             .x;
         let star_w = star_galley_w + ui.spacing().button_padding.x * 2.0;
@@ -129,10 +144,12 @@ pub fn show_lane_header(
             p_resp.request_focus();
             let char_len = lane.path_input.chars().count();
             let mut state = egui::TextEdit::load_state(ctx, addr_id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(char_len),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                )));
             state.store(ctx, addr_id);
         }
 
@@ -181,7 +198,11 @@ pub fn show_section_header(
     ui.horizontal(|ui| {
         let show_sort_label = column_width >= 150.0;
         let right_reserve = if sec_idx == 0 {
-            if show_sort_label { 84.0 } else { 28.0 }
+            if show_sort_label {
+                84.0
+            } else {
+                28.0
+            }
         } else if show_sort_label {
             58.0
         } else {

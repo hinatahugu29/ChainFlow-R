@@ -1,3 +1,4 @@
+use crate::runtime::Runtime;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
@@ -6,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use crate::runtime::Runtime;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -205,7 +205,11 @@ fn collect_zip_items(src: &Path, base_prefix: &Path, out: &mut Vec<(PathBuf, Str
 
     if src.is_dir() {
         if !zip_name.is_empty() {
-            out.push((src.to_path_buf(), format!("{}/", zip_name.trim_end_matches('/')), true));
+            out.push((
+                src.to_path_buf(),
+                format!("{}/", zip_name.trim_end_matches('/')),
+                true,
+            ));
         }
         if let Ok(rd) = std::fs::read_dir(src) {
             for entry in rd.flatten() {
@@ -251,8 +255,13 @@ where
     }
 
     let total = items.len().max(1);
-    let file = File::create(dest_zip)
-        .map_err(|e| format!("ZIP ファイルの作成に失敗しました ({}): {}", dest_zip.display(), e))?;
+    let file = File::create(dest_zip).map_err(|e| {
+        format!(
+            "ZIP ファイルの作成に失敗しました ({}): {}",
+            dest_zip.display(),
+            e
+        )
+    })?;
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -290,8 +299,8 @@ where
             writer
                 .start_file(zip_name, options)
                 .map_err(|e| format!("ファイル追加失敗 ({}): {}", zip_name, e))?;
-            let mut src_file = File::open(src)
-                .map_err(|e| format!("読み込み失敗 ({}): {}", src.display(), e))?;
+            let mut src_file =
+                File::open(src).map_err(|e| format!("読み込み失敗 ({}): {}", src.display(), e))?;
             io::copy(&mut src_file, &mut writer)
                 .map_err(|e| format!("書き込み失敗 ({}): {}", src.display(), e))?;
         }
@@ -384,8 +393,13 @@ where
             }
         };
 
-    std::fs::create_dir_all(&extract_root)
-        .map_err(|e| format!("展開先フォルダの作成失敗 ({}): {}", extract_root.display(), e))?;
+    std::fs::create_dir_all(&extract_root).map_err(|e| {
+        format!(
+            "展開先フォルダの作成失敗 ({}): {}",
+            extract_root.display(),
+            e
+        )
+    })?;
 
     let result = extract_entries(
         &mut archive,
@@ -491,40 +505,44 @@ pub fn spawn_compress_to_zip(
     paths: Vec<PathBuf>,
 ) {
     let tx_panic = tx.clone();
-    rt.spawn_long("zip", move || {
-        let mut errors = Vec::new();
-        let mut affected = HashSet::new();
+    rt.spawn_long(
+        "zip",
+        move || {
+            let mut errors = Vec::new();
+            let mut affected = HashSet::new();
 
-        if let Some(dest_zip) = default_zip_output_path(&paths) {
-            if let Some(parent) = dest_zip.parent() {
-                affected.insert(parent.to_path_buf());
+            if let Some(dest_zip) = default_zip_output_path(&paths) {
+                if let Some(parent) = dest_zip.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+                if let Err(e) = compress_paths_to_zip(
+                    &paths,
+                    &dest_zip,
+                    &cancel_flag,
+                    |completed, total, item| {
+                        let _ = tx.send(AppMessage::FileOperationProgress {
+                            op_id,
+                            completed,
+                            total,
+                            current_item: item.to_string(),
+                        });
+                    },
+                ) {
+                    errors.push(e);
+                }
             }
-            if let Err(e) = compress_paths_to_zip(
-                &paths,
-                &dest_zip,
-                &cancel_flag,
-                |completed, total, item| {
-                    let _ = tx.send(AppMessage::FileOperationProgress {
-                        op_id,
-                        completed,
-                        total,
-                        current_item: item.to_string(),
-                    });
-                },
-            ) {
-                errors.push(e);
-            }
-        }
 
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: Some(op_id),
-            affected_dirs: affected.into_iter().collect(),
-            removed_paths: Vec::new(),
-            restored_paths: Vec::new(),
-            errors,
-            undo_record: None,
-        });
-    }, crate::file_ops::finish_on_panic(tx_panic, Some(op_id)));
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: Some(op_id),
+                affected_dirs: affected.into_iter().collect(),
+                removed_paths: Vec::new(),
+                restored_paths: Vec::new(),
+                errors,
+                undo_record: None,
+            });
+        },
+        crate::file_ops::finish_on_panic(tx_panic, Some(op_id)),
+    );
 }
 
 pub fn spawn_extract_zips(
@@ -535,53 +553,57 @@ pub fn spawn_extract_zips(
     zip_paths: Vec<PathBuf>,
 ) {
     let tx_panic = tx.clone();
-    rt.spawn_long("unzip", move || {
-        let mut errors = Vec::new();
-        let mut affected = HashSet::new();
-        let total_zips = zip_paths.len().max(1);
+    rt.spawn_long(
+        "unzip",
+        move || {
+            let mut errors = Vec::new();
+            let mut affected = HashSet::new();
+            let total_zips = zip_paths.len().max(1);
 
-        for (z_idx, zip_path) in zip_paths.iter().enumerate() {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break;
+            for (z_idx, zip_path) in zip_paths.iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(parent) = zip_path.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+
+                let zip_name = zip_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive.zip")
+                    .to_string();
+
+                if let Err(e) =
+                    extract_zip_smart(zip_path, &cancel_flag, |completed, total, item| {
+                        let label = if total_zips > 1 {
+                            format!("[{}/{}] {} - {}", z_idx + 1, total_zips, zip_name, item)
+                        } else {
+                            item.to_string()
+                        };
+                        let _ = tx.send(AppMessage::FileOperationProgress {
+                            op_id,
+                            completed,
+                            total,
+                            current_item: label,
+                        });
+                    })
+                {
+                    errors.push(e);
+                }
             }
-            if let Some(parent) = zip_path.parent() {
-                affected.insert(parent.to_path_buf());
-            }
 
-            let zip_name = zip_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archive.zip")
-                .to_string();
-
-            if let Err(e) =
-                extract_zip_smart(zip_path, &cancel_flag, |completed, total, item| {
-                    let label = if total_zips > 1 {
-                        format!("[{}/{}] {} - {}", z_idx + 1, total_zips, zip_name, item)
-                    } else {
-                        item.to_string()
-                    };
-                    let _ = tx.send(AppMessage::FileOperationProgress {
-                        op_id,
-                        completed,
-                        total,
-                        current_item: label,
-                    });
-                })
-            {
-                errors.push(e);
-            }
-        }
-
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: Some(op_id),
-            affected_dirs: affected.into_iter().collect(),
-            removed_paths: Vec::new(),
-            restored_paths: Vec::new(),
-            errors,
-            undo_record: None,
-        });
-    }, crate::file_ops::finish_on_panic(tx_panic, Some(op_id)));
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: Some(op_id),
+                affected_dirs: affected.into_iter().collect(),
+                removed_paths: Vec::new(),
+                restored_paths: Vec::new(),
+                errors,
+                undo_record: None,
+            });
+        },
+        crate::file_ops::finish_on_panic(tx_panic, Some(op_id)),
+    );
 }
 
 #[cfg(test)]
@@ -626,13 +648,22 @@ mod tests {
 
         let zip_path = root.join("proj.zip");
         let cancel = AtomicBool::new(false);
-        compress_paths_to_zip(std::slice::from_ref(&folder), &zip_path, &cancel, |_, _, _| {}).unwrap();
+        compress_paths_to_zip(
+            std::slice::from_ref(&folder),
+            &zip_path,
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
         assert!(zip_path.exists());
 
         // 元フォルダを削除してから展開 -> 二重フォルダ(proj/proj)にならず proj/hello.txt に展開されること
         std::fs::remove_dir_all(&folder).unwrap();
         extract_zip_smart(&zip_path, &cancel, |_, _, _| {}).unwrap();
-        assert_eq!(std::fs::read_to_string(folder.join("hello.txt")).unwrap(), "world");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("hello.txt")).unwrap(),
+            "world"
+        );
 
         // 既に proj/ がある状態で再展開 -> proj_1/hello.txt に衝突回避されること
         extract_zip_smart(&zip_path, &cancel, |_, _, _| {}).unwrap();
@@ -678,21 +709,38 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         // 2015-06-15 12:34:56 頃（ローカル時刻）。ZIP の日時は 2 秒単位なので偶数秒にする
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_434_371_696);
-        File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         set_path_modified(&folder.join("sub"), old, true);
 
         let zip_path = root.join("keep.zip");
         let cancel = AtomicBool::new(false);
-        compress_paths_to_zip(std::slice::from_ref(&folder), &zip_path, &cancel, |_, _, _| {}).unwrap();
+        compress_paths_to_zip(
+            std::slice::from_ref(&folder),
+            &zip_path,
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         extract_zip_smart(&zip_path, &cancel, |_, _, _| {}).unwrap();
 
         let diff = |p: &Path| {
             let m = std::fs::metadata(p).unwrap().modified().unwrap();
-            m.duration_since(old).unwrap_or_else(|e| e.duration()).as_secs()
+            m.duration_since(old)
+                .unwrap_or_else(|e| e.duration())
+                .as_secs()
         };
         assert!(diff(&file) <= 2, "file mtime off by {}s", diff(&file));
-        assert!(diff(&folder.join("sub")) <= 2, "dir mtime off by {}s", diff(&folder.join("sub")));
+        assert!(
+            diff(&folder.join("sub")) <= 2,
+            "dir mtime off by {}s",
+            diff(&folder.join("sub"))
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -716,7 +764,10 @@ mod tests {
             }
         });
         assert!(result.is_err());
-        assert!(!root.join("bundle").exists(), "partial folder should be removed");
+        assert!(
+            !root.join("bundle").exists(),
+            "partial folder should be removed"
+        );
         assert!(zip_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -729,8 +780,13 @@ mod tests {
         let root = make_temp_dir("encrypted");
         let zip_path = root.join("secret.zip");
         let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
-        zw.start_file("a.txt", SimpleFileOptions::default().with_deprecated_encryption(b"pw").unwrap())
-            .unwrap();
+        zw.start_file(
+            "a.txt",
+            SimpleFileOptions::default()
+                .with_deprecated_encryption(b"pw")
+                .unwrap(),
+        )
+        .unwrap();
         zw.write_all(b"hidden").unwrap();
         zw.finish().unwrap();
 
@@ -747,7 +803,12 @@ mod tests {
         let root = make_temp_dir("collide");
         let zip_path = root.join("dup.zip");
         let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
-        for (name, body) in [("a?.txt", "q"), ("a*.txt", "s"), ("Readme.txt", "1"), ("README.txt", "2")] {
+        for (name, body) in [
+            ("a?.txt", "q"),
+            ("a*.txt", "s"),
+            ("Readme.txt", "1"),
+            ("README.txt", "2"),
+        ] {
             zw.start_file(name, SimpleFileOptions::default()).unwrap();
             zw.write_all(body.as_bytes()).unwrap();
         }
@@ -760,7 +821,11 @@ mod tests {
             .map(|e| std::fs::read_to_string(e.path()).unwrap())
             .collect();
         contents.sort();
-        assert_eq!(contents, vec!["1", "2", "q", "s"], "no entry may be overwritten");
+        assert_eq!(
+            contents,
+            vec!["1", "2", "q", "s"],
+            "no entry may be overwritten"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -784,12 +849,19 @@ mod tests {
         f.set_len(u32::MAX as u64 + 1024).unwrap();
         drop(f);
         let zip_path = root.join("big.zip");
-        compress_paths_to_zip(std::slice::from_ref(&big), &zip_path, &AtomicBool::new(false), |_, _, _| {})
-            .expect("zip64 compress");
+        compress_paths_to_zip(
+            std::slice::from_ref(&big),
+            &zip_path,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .expect("zip64 compress");
         std::fs::remove_file(&big).unwrap();
         extract_zip_smart(&zip_path, &AtomicBool::new(false), |_, _, _| {}).expect("zip64 extract");
         assert_eq!(
-            std::fs::metadata(root.join("big").join("big.bin")).unwrap().len(),
+            std::fs::metadata(root.join("big").join("big.bin"))
+                .unwrap()
+                .len(),
             u32::MAX as u64 + 1024
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -797,11 +869,23 @@ mod tests {
 
     #[test]
     fn sanitize_replaces_windows_reserved_names() {
-        assert_eq!(sanitize_zip_rel_path("dir/CON.txt"), Some(PathBuf::from("dir").join("_CON.txt")));
+        assert_eq!(
+            sanitize_zip_rel_path("dir/CON.txt"),
+            Some(PathBuf::from("dir").join("_CON.txt"))
+        );
         assert_eq!(sanitize_zip_rel_path("nul"), Some(PathBuf::from("_nul")));
-        assert_eq!(sanitize_zip_rel_path("a?b*.txt"), Some(PathBuf::from("a_b_.txt")));
-        assert_eq!(sanitize_zip_rel_path("trail. "), Some(PathBuf::from("trail")));
-        assert_eq!(sanitize_zip_rel_path("COM10.txt"), Some(PathBuf::from("COM10.txt")));
+        assert_eq!(
+            sanitize_zip_rel_path("a?b*.txt"),
+            Some(PathBuf::from("a_b_.txt"))
+        );
+        assert_eq!(
+            sanitize_zip_rel_path("trail. "),
+            Some(PathBuf::from("trail"))
+        );
+        assert_eq!(
+            sanitize_zip_rel_path("COM10.txt"),
+            Some(PathBuf::from("COM10.txt"))
+        );
         assert_eq!(sanitize_zip_rel_path("../evil"), None);
     }
 }

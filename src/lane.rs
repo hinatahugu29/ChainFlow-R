@@ -173,15 +173,12 @@ impl Section {
     ) -> &[usize] {
         let trimmed_query = filter_query.trim();
         let cache_hit = !self.entries_dirty
-            && self
-                .cache_key
-                .as_ref()
-                .is_some_and(|(sm, sd, fm, q)| {
-                    *sm == sort_mode
-                        && *sd == sort_desc
-                        && *fm == filter_mode
-                        && q.as_str() == trimmed_query
-                });
+            && self.cache_key.as_ref().is_some_and(|(sm, sd, fm, q)| {
+                *sm == sort_mode
+                    && *sd == sort_desc
+                    && *fm == filter_mode
+                    && q.as_str() == trimmed_query
+            });
         if cache_hit {
             return &self.cached_indices;
         }
@@ -215,16 +212,8 @@ impl Section {
             let res = match sort_mode {
                 SortMode::Name => natural_cmp(&a.name, &b.name),
                 SortMode::Extension => {
-                    let a_ext = a
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
-                    let b_ext = b
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
+                    let a_ext = a.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let b_ext = b.path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     natural_cmp(a_ext, b_ext).then_with(|| natural_cmp(&a.name, &b.name))
                 }
                 SortMode::Size => a
@@ -312,7 +301,8 @@ impl Lane {
 
     pub fn new_with_root(id: usize, root_path: PathBuf) -> Self {
         let mut lane = Self::new(id, root_path.clone());
-        lane.columns.push(Column::new(vec![Section::new(root_path)]));
+        lane.columns
+            .push(Column::new(vec![Section::new(root_path)]));
         lane.selected_paths.push(HashSet::new());
         lane
     }
@@ -534,11 +524,23 @@ mod tests {
 
     #[test]
     fn natural_sort_orders_numeric_segments_naturally() {
-        let mut names = vec!["file10.txt", "file2.txt", "File1.txt", "file20.txt", "file03.txt"];
+        let mut names = vec![
+            "file10.txt",
+            "file2.txt",
+            "File1.txt",
+            "file20.txt",
+            "file03.txt",
+        ];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
             names,
-            vec!["File1.txt", "file2.txt", "file03.txt", "file10.txt", "file20.txt"]
+            vec![
+                "File1.txt",
+                "file2.txt",
+                "file03.txt",
+                "file10.txt",
+                "file20.txt"
+            ]
         );
     }
 
@@ -580,7 +582,9 @@ mod tests {
 
         tab.lanes[0]
             .columns
-            .push(Column::new(vec![Section::new(PathBuf::from("C:\\Root\\Sub"))]));
+            .push(Column::new(vec![Section::new(PathBuf::from(
+                "C:\\Root\\Sub",
+            ))]));
         tab.update_name();
         assert_eq!(tab.name, "Root > Sub");
     }
@@ -589,7 +593,9 @@ mod tests {
     fn lane_display_path_tracks_active_or_rightmost_column() {
         let mut lane = Lane::new_with_root(0, PathBuf::from("C:\\Root"));
         lane.columns
-            .push(Column::new(vec![Section::new(PathBuf::from("C:\\Root\\Sub"))]));
+            .push(Column::new(vec![Section::new(PathBuf::from(
+                "C:\\Root\\Sub",
+            ))]));
         lane.path_input.clear();
 
         assert_eq!(lane.root_path(), PathBuf::from("C:\\Root"));

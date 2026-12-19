@@ -1,3 +1,4 @@
+use crate::runtime::Runtime;
 use chrono::{DateTime, Local};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -5,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
-use crate::runtime::Runtime;
 
 use crate::shortcut_lnk;
 use crate::types::{
@@ -306,15 +306,19 @@ pub fn spawn_prepare_transfer(
     duplicate_in_place: bool,
 ) {
     let tx_panic = tx.clone();
-    rt.spawn_long("prepare", move || {
-        let items = prepare_transfer_items(paths, &dest_dir, action, duplicate_in_place);
-        let _ = tx.send(AppMessage::TransferPrepared {
-            request_id,
-            items,
-            dest_dir,
-            action,
-        });
-    }, finish_on_panic(tx_panic, None));
+    rt.spawn_long(
+        "prepare",
+        move || {
+            let items = prepare_transfer_items(paths, &dest_dir, action, duplicate_in_place);
+            let _ = tx.send(AppMessage::TransferPrepared {
+                request_id,
+                items,
+                dest_dir,
+                action,
+            });
+        },
+        finish_on_panic(tx_panic, None),
+    );
 }
 
 /// 衝突解決方針に従って最終的な出力先パスを返す（スキップ時は `None`）
@@ -500,7 +504,12 @@ fn contains_dir_links(dir: &Path) -> bool {
     false
 }
 
-fn move_merge<F>(src: &Path, target: &Path, cancel_flag: &AtomicBool, on_item: &mut F) -> Result<(), String>
+fn move_merge<F>(
+    src: &Path,
+    target: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+) -> Result<(), String>
 where
     F: FnMut(CopyEvent),
 {
@@ -542,7 +551,12 @@ where
             .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
         for entry in read_dir {
             let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
-            move_merge(&entry.path(), &target.join(entry.file_name()), cancel_flag, on_item)?;
+            move_merge(
+                &entry.path(),
+                &target.join(entry.file_name()),
+                cancel_flag,
+                on_item,
+            )?;
         }
         // 中身を移し終えた移動元フォルダを片付ける
         return std::fs::remove_dir(src)
@@ -633,7 +647,10 @@ pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
 
     let ret = unsafe { SHFileOperationW(&mut op) };
     if ret != 0 {
-        return Err(format!("ゴミ箱への移動に失敗しました (error code: {})", ret));
+        return Err(format!(
+            "ゴミ箱への移動に失敗しました (error code: {})",
+            ret
+        ));
     }
     if op.fAnyOperationsAborted.as_bool() {
         return Err("ゴミ箱への移動がキャンセルされました。".to_string());
@@ -742,8 +759,7 @@ pub fn delete_entry_permanently(path: &Path) -> Result<(), String> {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 clear_readonly_recursive(path);
-                std::fs::remove_file(path)
-                    .map_err(|e2| format_delete_error("ファイル", path, &e2))
+                std::fs::remove_file(path).map_err(|e2| format_delete_error("ファイル", path, &e2))
             }
             Err(e) => Err(format_delete_error("ファイル", path, &e)),
         }
@@ -761,12 +777,7 @@ pub fn create_entry(is_dir: bool, target: &Path) -> Result<(), String> {
     }
 }
 
-pub fn spawn_load_directory(
-    rt: &Runtime,
-    tx: Sender<AppMessage>,
-    lane_id: usize,
-    path: PathBuf,
-) {
+pub fn spawn_load_directory(rt: &Runtime, tx: Sender<AppMessage>, lane_id: usize, path: PathBuf) {
     spawn_load_directory_inner(rt, tx, lane_id, path, true);
 }
 
@@ -852,7 +863,9 @@ fn volume_key(p: &Path) -> Option<String> {
     use std::path::{Component, Prefix};
     match p.components().next()? {
         Component::Prefix(prefix) => Some(match prefix.kind() {
-            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", (d as char).to_ascii_lowercase()),
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                format!("{}:", (d as char).to_ascii_lowercase())
+            }
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
                 r"\\{}\{}",
                 server.to_string_lossy().to_lowercase(),
@@ -889,7 +902,11 @@ pub enum CopyEvent<'a> {
     /// 1 ファイルのコピーが完了した
     FileDone(&'a Path),
     /// 大きなファイルのコピー途中経過（バイト単位）
-    Bytes { path: &'a Path, done: u64, total: u64 },
+    Bytes {
+        path: &'a Path,
+        done: u64,
+        total: u64,
+    },
 }
 
 pub(crate) const CANCELLED_MSG: &str = "操作をキャンセルしました。";
@@ -910,7 +927,8 @@ where
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        CopyFileExW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        CopyFileExW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS,
+        LPPROGRESS_ROUTINE_CALLBACK_REASON,
     };
 
     const PROGRESS_CONTINUE: COPYPROGRESSROUTINE_PROGRESS = COPYPROGRESSROUTINE_PROGRESS(0);
@@ -944,13 +962,20 @@ where
     }
 
     let to_wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     };
     let src_w = to_wide(src);
     let dst_w = to_wide(dst);
 
     let mut on_bytes = |p: &Path, done: u64, total: u64| {
-        on_event(CopyEvent::Bytes { path: p, done, total })
+        on_event(CopyEvent::Bytes {
+            path: p,
+            done,
+            total,
+        })
     };
     let mut ctx = Ctx {
         cancel: cancel_flag,
@@ -1101,273 +1126,293 @@ pub fn spawn_planned_transfer(
 ) {
     // ファイル I/O は長時間ブロックするため UI スレッドではなくワーカースレッドで実行する
     let tx_panic = tx.clone();
-    rt.spawn_long("transfer", move || {
-        // 移動は「リネーム」なので、配下のフォルダを監視していると拒否される。実行中は監視を外す
-        let _pause = (action == ClipboardAction::Move).then(crate::dir_watcher::pause_watching);
-        let total = count_work_items(&pairs, action);
-        let mut completed = 0usize;
-        let mut errors = Vec::new();
-        let mut affected = HashSet::new();
-        let mut succeeded_pairs = Vec::new();
-        let mut undo_pairs = Vec::new();
-        let mut created_copies = Vec::new();
-        // 上書きでゴミ箱へ退避し、Undo で元に戻せる既存項目
-        let mut overwritten = Vec::new();
+    rt.spawn_long(
+        "transfer",
+        move || {
+            // 移動は「リネーム」なので、配下のフォルダを監視していると拒否される。実行中は監視を外す
+            let _pause = (action == ClipboardAction::Move).then(crate::dir_watcher::pause_watching);
+            let total = count_work_items(&pairs, action);
+            let mut completed = 0usize;
+            let mut errors = Vec::new();
+            let mut affected = HashSet::new();
+            let mut succeeded_pairs = Vec::new();
+            let mut undo_pairs = Vec::new();
+            let mut created_copies = Vec::new();
+            // 上書きでゴミ箱へ退避し、Undo で元に戻せる既存項目
+            let mut overwritten = Vec::new();
 
-        let _ = tx.send(AppMessage::FileOperationProgress {
-            op_id,
-            completed: 0,
-            total,
-            current_item: "準備中...".to_string(),
-        });
+            let _ = tx.send(AppMessage::FileOperationProgress {
+                op_id,
+                completed: 0,
+                total,
+                current_item: "準備中...".to_string(),
+            });
 
-        for (src, target) in pairs {
-            if cancel_flag.load(AtomicOrdering::Relaxed) {
-                errors.push("操作をキャンセルしました。".to_string());
-                break;
-            }
-            if let Some(parent) = src.parent() {
-                affected.insert(parent.to_path_buf());
-            }
-            if let Some(parent) = target.parent() {
-                affected.insert(parent.to_path_buf());
-            }
-            let target_existed = target.exists();
-            // フォルダ同士のマージ移動は、取り消すと移動先に元からあった中身まで戻してしまうため Undo 対象外
-            let is_merge = target_existed && is_real_dir(&src) && is_real_dir(&target);
-            let mut trashed = Vec::new();
-            let res = {
-                let tx_prog = tx.clone();
-                let mut last_bytes_sent = std::time::Instant::now();
-                let mut on_item = |ev: CopyEvent| {
-                    let (p, item) = match ev {
-                        CopyEvent::FileDone(p) => {
-                            // フォルダのマージ移動では見込みより多く通知されることがあるので上限で抑える
-                            completed = (completed + 1).min(total);
-                            (p, None)
-                        }
-                        CopyEvent::Bytes { path, done, total } => {
-                            // 大きなファイルだけ、間引いてパーセント表示する
-                            if total < LARGE_FILE_PROGRESS_BYTES
-                                || last_bytes_sent.elapsed() < Duration::from_millis(150)
-                            {
-                                return;
-                            }
-                            last_bytes_sent = std::time::Instant::now();
-                            (path, Some(done.saturating_mul(100) / total.max(1)))
-                        }
-                    };
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    let current_item = match item {
-                        Some(pct) => format!("{} ({}%)", name, pct),
-                        None => name.to_string(),
-                    };
-                    let _ = tx_prog.send(AppMessage::FileOperationProgress {
-                        op_id,
-                        completed,
-                        total,
-                        current_item,
-                    });
-                };
-                match action {
-                    ClipboardAction::Copy => copy_to_exact_path_tracked(
-                        &src,
-                        &target,
-                        &cancel_flag,
-                        &mut on_item,
-                        &mut trashed,
-                    ),
-                    ClipboardAction::Move => move_to_exact_path_tracked(
-                        &src,
-                        &target,
-                        &cancel_flag,
-                        &mut on_item,
-                        &mut trashed,
-                    ),
+            for (src, target) in pairs {
+                if cancel_flag.load(AtomicOrdering::Relaxed) {
+                    errors.push("操作をキャンセルしました。".to_string());
+                    break;
                 }
-            };
-            // ネットワーク上はゴミ箱が無く完全削除になるため、戻せない
-            let restorable_overwrite =
-                !is_merge && !trashed.is_empty() && !is_network_path(&target);
-            match res {
-                Ok(()) => match action {
-                    ClipboardAction::Move => {
-                        if !is_merge {
-                            undo_pairs.push((src.clone(), target.clone()));
-                            if restorable_overwrite {
+                if let Some(parent) = src.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+                if let Some(parent) = target.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+                let target_existed = target.exists();
+                // フォルダ同士のマージ移動は、取り消すと移動先に元からあった中身まで戻してしまうため Undo 対象外
+                let is_merge = target_existed && is_real_dir(&src) && is_real_dir(&target);
+                let mut trashed = Vec::new();
+                let res = {
+                    let tx_prog = tx.clone();
+                    let mut last_bytes_sent = std::time::Instant::now();
+                    let mut on_item = |ev: CopyEvent| {
+                        let (p, item) = match ev {
+                            CopyEvent::FileDone(p) => {
+                                // フォルダのマージ移動では見込みより多く通知されることがあるので上限で抑える
+                                completed = (completed + 1).min(total);
+                                (p, None)
+                            }
+                            CopyEvent::Bytes { path, done, total } => {
+                                // 大きなファイルだけ、間引いてパーセント表示する
+                                if total < LARGE_FILE_PROGRESS_BYTES
+                                    || last_bytes_sent.elapsed() < Duration::from_millis(150)
+                                {
+                                    return;
+                                }
+                                last_bytes_sent = std::time::Instant::now();
+                                (path, Some(done.saturating_mul(100) / total.max(1)))
+                            }
+                        };
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        let current_item = match item {
+                            Some(pct) => format!("{} ({}%)", name, pct),
+                            None => name.to_string(),
+                        };
+                        let _ = tx_prog.send(AppMessage::FileOperationProgress {
+                            op_id,
+                            completed,
+                            total,
+                            current_item,
+                        });
+                    };
+                    match action {
+                        ClipboardAction::Copy => copy_to_exact_path_tracked(
+                            &src,
+                            &target,
+                            &cancel_flag,
+                            &mut on_item,
+                            &mut trashed,
+                        ),
+                        ClipboardAction::Move => move_to_exact_path_tracked(
+                            &src,
+                            &target,
+                            &cancel_flag,
+                            &mut on_item,
+                            &mut trashed,
+                        ),
+                    }
+                };
+                // ネットワーク上はゴミ箱が無く完全削除になるため、戻せない
+                let restorable_overwrite =
+                    !is_merge && !trashed.is_empty() && !is_network_path(&target);
+                match res {
+                    Ok(()) => match action {
+                        ClipboardAction::Move => {
+                            if !is_merge {
+                                undo_pairs.push((src.clone(), target.clone()));
+                                if restorable_overwrite {
+                                    overwritten.append(&mut trashed);
+                                }
+                            }
+                            succeeded_pairs.push((src, target));
+                        }
+                        ClipboardAction::Copy => {
+                            if !target_existed {
+                                created_copies.push(target);
+                            } else if restorable_overwrite {
+                                // 上書きコピー：取り消し時は複製をゴミ箱へ送り、退避した元を戻す
+                                created_copies.push(target);
                                 overwritten.append(&mut trashed);
                             }
                         }
-                        succeeded_pairs.push((src, target));
-                    }
-                    ClipboardAction::Copy => {
-                        if !target_existed {
-                            created_copies.push(target);
-                        } else if restorable_overwrite {
-                            // 上書きコピー：取り消し時は複製をゴミ箱へ送り、退避した元を戻す
-                            created_copies.push(target);
-                            overwritten.append(&mut trashed);
+                    },
+                    Err(err) => {
+                        errors.push(err);
+                        if cancel_flag.load(AtomicOrdering::Relaxed) {
+                            break;
                         }
-                    }
-                },
-                Err(err) => {
-                    errors.push(err);
-                    if cancel_flag.load(AtomicOrdering::Relaxed) {
-                        break;
                     }
                 }
             }
-        }
 
-        let removed_paths: Vec<PathBuf> = if action == ClipboardAction::Move {
-            succeeded_pairs.iter().map(|(s, _)| s.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let restored_paths: Vec<PathBuf> = match action {
-            ClipboardAction::Move => succeeded_pairs.iter().map(|(_, d)| d.clone()).collect(),
-            ClipboardAction::Copy => created_copies.clone(),
-        };
+            let removed_paths: Vec<PathBuf> = if action == ClipboardAction::Move {
+                succeeded_pairs.iter().map(|(s, _)| s.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let restored_paths: Vec<PathBuf> = match action {
+                ClipboardAction::Move => succeeded_pairs.iter().map(|(_, d)| d.clone()).collect(),
+                ClipboardAction::Copy => created_copies.clone(),
+            };
 
-        // この時刻より後にゴミ箱へ入った物（Undo 自身が送る複製など）は、退避した元として扱わない
-        let overwritten = crate::undo::Overwritten {
-            paths: overwritten,
-            trashed_before: crate::recycle_bin::filetime_now(),
-        };
-        let undo_record = match action {
-            ClipboardAction::Move if !undo_pairs.is_empty() => Some(UndoRecord::Move {
-                pairs: undo_pairs,
-                overwritten,
-            }),
-            ClipboardAction::Copy if !created_copies.is_empty() => Some(UndoRecord::Copy {
-                created: created_copies,
-                overwritten,
-            }),
-            _ => None,
-        };
+            // この時刻より後にゴミ箱へ入った物（Undo 自身が送る複製など）は、退避した元として扱わない
+            let overwritten = crate::undo::Overwritten {
+                paths: overwritten,
+                trashed_before: crate::recycle_bin::filetime_now(),
+            };
+            let undo_record = match action {
+                ClipboardAction::Move if !undo_pairs.is_empty() => Some(UndoRecord::Move {
+                    pairs: undo_pairs,
+                    overwritten,
+                }),
+                ClipboardAction::Copy if !created_copies.is_empty() => Some(UndoRecord::Copy {
+                    created: created_copies,
+                    overwritten,
+                }),
+                _ => None,
+            };
 
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: Some(op_id),
-            affected_dirs: affected.into_iter().collect(),
-            removed_paths,
-            restored_paths,
-            errors,
-            undo_record,
-        });
-    }, finish_on_panic(tx_panic, Some(op_id)));
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: Some(op_id),
+                affected_dirs: affected.into_iter().collect(),
+                removed_paths,
+                restored_paths,
+                errors,
+                undo_record,
+            });
+        },
+        finish_on_panic(tx_panic, Some(op_id)),
+    );
 }
 
 pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name: String) {
     let tx_panic = tx.clone();
-    rt.spawn_long("rename", move || {
-        let _pause = crate::dir_watcher::pause_watching();
-        let mut affected = Vec::new();
-        if let Some(parent) = from.parent() {
-            affected.push(parent.to_path_buf());
-        }
-        let (errors, removed_paths, restored_paths, undo_record) = match rename_entry(&from, &to_name)
-        {
-            Ok(target) if target != from => (
-                Vec::new(),
-                vec![from.clone()],
-                vec![target.clone()],
-                Some(UndoRecord::Rename { from, to: target }),
-            ),
-            Ok(_) => (Vec::new(), Vec::new(), Vec::new(), None),
-            Err(e) => (vec![e], Vec::new(), Vec::new(), None),
-        };
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: None,
-            affected_dirs: affected,
-            removed_paths,
-            restored_paths,
-            errors,
-            undo_record,
-        });
-    }, finish_on_panic(tx_panic, None));
+    rt.spawn_long(
+        "rename",
+        move || {
+            let _pause = crate::dir_watcher::pause_watching();
+            let mut affected = Vec::new();
+            if let Some(parent) = from.parent() {
+                affected.push(parent.to_path_buf());
+            }
+            let (errors, removed_paths, restored_paths, undo_record) =
+                match rename_entry(&from, &to_name) {
+                    Ok(target) if target != from => (
+                        Vec::new(),
+                        vec![from.clone()],
+                        vec![target.clone()],
+                        Some(UndoRecord::Rename { from, to: target }),
+                    ),
+                    Ok(_) => (Vec::new(), Vec::new(), Vec::new(), None),
+                    Err(e) => (vec![e], Vec::new(), Vec::new(), None),
+                };
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: None,
+                affected_dirs: affected,
+                removed_paths,
+                restored_paths,
+                errors,
+                undo_record,
+            });
+        },
+        finish_on_panic(tx_panic, None),
+    );
 }
 
 pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
     let tx_panic = tx.clone();
-    rt.spawn_long("trash", move || {
-        let _pause = crate::dir_watcher::pause_watching();
-        let affected: HashSet<PathBuf> = paths
-            .iter()
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .collect();
+    rt.spawn_long(
+        "trash",
+        move || {
+            let _pause = crate::dir_watcher::pause_watching();
+            let affected: HashSet<PathBuf> = paths
+                .iter()
+                .filter_map(|p| p.parent().map(Path::to_path_buf))
+                .collect();
 
-        // ネットワーク上はゴミ箱が無く完全削除になるため Undo の対象外
-        let undoable = !contains_network_path(&paths);
-        let (errors, removed_paths, undo_record) = match move_to_trash(&paths) {
-            Ok(()) => {
-                let undo = undoable.then(|| UndoRecord::Trash {
-                    paths: paths.clone(),
-                });
-                (Vec::new(), paths, undo)
-            }
-            Err(e) => (vec![e], Vec::new(), None),
-        };
+            // ネットワーク上はゴミ箱が無く完全削除になるため Undo の対象外
+            let undoable = !contains_network_path(&paths);
+            let (errors, removed_paths, undo_record) = match move_to_trash(&paths) {
+                Ok(()) => {
+                    let undo = undoable.then(|| UndoRecord::Trash {
+                        paths: paths.clone(),
+                    });
+                    (Vec::new(), paths, undo)
+                }
+                Err(e) => (vec![e], Vec::new(), None),
+            };
 
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: None,
-            affected_dirs: affected.into_iter().collect(),
-            removed_paths,
-            restored_paths: Vec::new(),
-            errors,
-            undo_record,
-        });
-    }, finish_on_panic(tx_panic, None));
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: None,
+                affected_dirs: affected.into_iter().collect(),
+                removed_paths,
+                restored_paths: Vec::new(),
+                errors,
+                undo_record,
+            });
+        },
+        finish_on_panic(tx_panic, None),
+    );
 }
 
 pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
     let tx_panic = tx.clone();
-    rt.spawn_long("delete", move || {
-        let _pause = crate::dir_watcher::pause_watching();
-        let mut errors = Vec::new();
-        let mut affected = HashSet::new();
-        let mut removed_paths = Vec::new();
+    rt.spawn_long(
+        "delete",
+        move || {
+            let _pause = crate::dir_watcher::pause_watching();
+            let mut errors = Vec::new();
+            let mut affected = HashSet::new();
+            let mut removed_paths = Vec::new();
 
-        for path in paths {
-            if let Some(parent) = path.parent() {
-                affected.insert(parent.to_path_buf());
+            for path in paths {
+                if let Some(parent) = path.parent() {
+                    affected.insert(parent.to_path_buf());
+                }
+                match delete_entry_permanently(&path) {
+                    Ok(()) => removed_paths.push(path),
+                    Err(e) => errors.push(e),
+                }
             }
-            match delete_entry_permanently(&path) {
-                Ok(()) => removed_paths.push(path),
-                Err(e) => errors.push(e),
-            }
-        }
 
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: None,
-            affected_dirs: affected.into_iter().collect(),
-            removed_paths,
-            restored_paths: Vec::new(),
-            errors,
-            undo_record: None,
-        });
-    }, finish_on_panic(tx_panic, None));
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: None,
+                affected_dirs: affected.into_iter().collect(),
+                removed_paths,
+                restored_paths: Vec::new(),
+                errors,
+                undo_record: None,
+            });
+        },
+        finish_on_panic(tx_panic, None),
+    );
 }
 
 pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: PathBuf) {
     let tx_panic = tx.clone();
-    rt.spawn_long("create", move || {
-        let mut affected = Vec::new();
-        if let Some(parent) = target.parent() {
-            affected.push(parent.to_path_buf());
-        }
-        let (errors, restored_paths) = match create_entry(is_dir, &target) {
-            Ok(_) => (Vec::new(), vec![target]),
-            Err(e) => (vec![e], Vec::new()),
-        };
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: None,
-            affected_dirs: affected,
-            removed_paths: Vec::new(),
-            restored_paths,
-            errors,
-            undo_record: None,
-        });
-    }, finish_on_panic(tx_panic, None));
+    rt.spawn_long(
+        "create",
+        move || {
+            let mut affected = Vec::new();
+            if let Some(parent) = target.parent() {
+                affected.push(parent.to_path_buf());
+            }
+            let (errors, restored_paths) = match create_entry(is_dir, &target) {
+                Ok(_) => (Vec::new(), vec![target]),
+                Err(e) => (vec![e], Vec::new()),
+            };
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: None,
+                affected_dirs: affected,
+                removed_paths: Vec::new(),
+                restored_paths,
+                errors,
+                undo_record: None,
+            });
+        },
+        finish_on_panic(tx_panic, None),
+    );
 }
 
 /// ファイルまたはフォルダを既定アプリで開く。
@@ -1480,11 +1525,8 @@ mod tests {
     use super::*;
 
     fn make_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "chainflow_r_test_{}_{}",
-            label,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chainflow_r_test_{}_{}", label, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -1580,7 +1622,10 @@ mod tests {
             None
         );
         let renamed = resolve_conflict_target(&src, &dst, ConflictResolution::Rename).unwrap();
-        assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "dst (1).txt");
+        assert_eq!(
+            renamed.file_name().unwrap().to_str().unwrap(),
+            "dst (1).txt"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1614,7 +1659,8 @@ mod tests {
         ));
 
         // 同一フォルダへのコピー貼り付けは別名 Ready になる
-        let dup = prepare_transfer_items(vec![fresh.clone()], &src_dir, ClipboardAction::Copy, true);
+        let dup =
+            prepare_transfer_items(vec![fresh.clone()], &src_dir, ClipboardAction::Copy, true);
         assert_eq!(dup.len(), 1);
         assert!(matches!(
             &dup[0],
@@ -1651,7 +1697,9 @@ mod tests {
     #[test]
     fn detects_unc_network_paths() {
         assert!(is_network_path(Path::new(r"\\fileserver\share\doc.xlsx")));
-        assert!(is_network_path(Path::new(r"\\?\UNC\fileserver\share\doc.xlsx")));
+        assert!(is_network_path(Path::new(
+            r"\\?\UNC\fileserver\share\doc.xlsx"
+        )));
         assert!(!is_network_path(Path::new(r"C:\Users\Test\doc.xlsx")));
     }
 
@@ -1682,7 +1730,10 @@ mod tests {
         move_to_exact_path(&src, &dst).unwrap();
 
         // 移動先にだけあったファイルが消えずに残り、移動元の中身が合流する
-        assert_eq!(std::fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(dst.join("keep.txt")).unwrap(),
+            "keep"
+        );
         assert_eq!(std::fs::read_to_string(dst.join("new.txt")).unwrap(), "new");
         assert!(!src.exists());
 
@@ -1699,7 +1750,10 @@ mod tests {
         assert!(same_path(&f, &variant));
         assert!(!same_path(&f, &root.join("other.txt")));
         // 存在しないパス同士も大文字小文字を無視して比較する
-        assert!(same_path(Path::new(r"C:\NoSuch\A.txt"), Path::new(r"c:\nosuch\a.txt")));
+        assert!(same_path(
+            Path::new(r"C:\NoSuch\A.txt"),
+            Path::new(r"c:\nosuch\a.txt")
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1786,7 +1840,10 @@ mod tests {
         let a = make_temp_dir(label);
         let base = std::env::current_dir().ok()?.join("target");
         let b = base.join(format!("chainflow_r_xvol_{}_{}", label, std::process::id()));
-        if same_volume(&std::fs::canonicalize(&a).ok()?, &std::fs::canonicalize(&base).ok()?) {
+        if same_volume(
+            &std::fs::canonicalize(&a).ok()?,
+            &std::fs::canonicalize(&base).ok()?,
+        ) {
             let _ = std::fs::remove_dir_all(&a);
             return None;
         }
@@ -1820,7 +1877,10 @@ mod tests {
         .unwrap();
         assert_eq!(done, 2);
         assert!(!src.exists());
-        assert_eq!(std::fs::read_to_string(dst.join("sub").join("2.txt")).unwrap(), "2");
+        assert_eq!(
+            std::fs::read_to_string(dst.join("sub").join("2.txt")).unwrap(),
+            "2"
+        );
 
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
@@ -1844,7 +1904,11 @@ mod tests {
             }
         });
         assert_eq!(res, Err(CANCELLED_MSG.to_string()));
-        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 5, "source must be intact");
+        assert_eq!(
+            std::fs::read_dir(&src).unwrap().count(),
+            5,
+            "source must be intact"
+        );
         assert!(!dst.exists(), "partial target should be removed");
 
         let _ = std::fs::remove_dir_all(&a);

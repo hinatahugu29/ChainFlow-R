@@ -65,7 +65,10 @@ impl Default for FileTheme {
             (&["html", "htm", "url"], "#E68A6E"),
             (&["css", "scss"], "#7AB8F5"),
             // 設定・構造化データ / DB
-            (&["json", "yaml", "yml", "toml", "xml", "ini", "cfg"], "#E5C585"),
+            (
+                &["json", "yaml", "yml", "toml", "xml", "ini", "cfg"],
+                "#E5C585",
+            ),
             (&["db", "sqlite", "sql"], "#56B8B2"),
             // 自動化スクリプト
             (&["ahk", "bat", "cmd", "ps1", "vbs", "sh"], "#EED070"),
@@ -317,7 +320,9 @@ pub enum AppMessage {
         keep_lnk_targets: bool,
     },
     /// Undo の完了通知（`FileOperationFinished` の直後に送られる）
-    UndoCompleted { ok: bool },
+    UndoCompleted {
+        ok: bool,
+    },
     LnkTargetsResolved {
         lane_id: usize,
         dir_path: PathBuf,

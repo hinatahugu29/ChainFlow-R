@@ -17,7 +17,9 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 pub fn log_path() -> PathBuf {
     // テストは意図的にパニックさせるものがあるため、利用者の実際のログを汚さないよう一時フォルダへ書く
     if cfg!(test) {
-        return std::env::temp_dir().join("chainflow_r_test_logs").join(LOG_FILE);
+        return std::env::temp_dir()
+            .join("chainflow_r_test_logs")
+            .join(LOG_FILE);
     }
     crate::session::config_dir().join(LOG_FILE)
 }
@@ -41,7 +43,11 @@ fn append_to(path: &Path, level: &str, msg: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let _ = writeln!(f, "[{}] {} {}", now, level, msg);
     }

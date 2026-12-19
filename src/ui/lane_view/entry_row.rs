@@ -94,14 +94,11 @@ pub fn show_entry_row(
             (false, false) => entry.name.clone(),
         };
 
-        let show_detailed_meta =
-            rctx.view_mode == ViewMode::Detailed && rctx.column_width >= 260.0;
+        let show_detailed_meta = rctx.view_mode == ViewMode::Detailed && rctx.column_width >= 260.0;
         let meta_w = if show_detailed_meta { 168.0 } else { 0.0 };
         let name_max_w = (ui.available_width() - meta_w - 6.0).max(40.0);
-        let (name_rect, mut resp) = ui.allocate_exact_size(
-            egui::vec2(name_max_w, 20.0),
-            egui::Sense::click_and_drag(),
-        );
+        let (name_rect, mut resp) =
+            ui.allocate_exact_size(egui::vec2(name_max_w, 20.0), egui::Sense::click_and_drag());
 
         if is_selected {
             ui.painter()
@@ -111,18 +108,21 @@ pub fn show_entry_row(
                 .rect_filled(name_rect, 2.0_f32, ui.visuals().widgets.hovered.bg_fill);
         }
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect.shrink2(egui::vec2(4.0, 0.0))), |ui| {
-            let text_color = if is_selected {
-                egui::Color32::WHITE
-            } else {
-                ui.visuals().text_color()
-            };
-            ui.add(
-                egui::Label::new(egui::RichText::new(&display_label).color(text_color))
-                    .truncate()
-                    .selectable(false),
-            );
-        });
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(name_rect.shrink2(egui::vec2(4.0, 0.0))),
+            |ui| {
+                let text_color = if is_selected {
+                    egui::Color32::WHITE
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&display_label).color(text_color))
+                        .truncate()
+                        .selectable(false),
+                );
+            },
+        );
         resp = resp.on_hover_text(&entry.name);
 
         if resp.clicked() {
@@ -372,7 +372,8 @@ fn show_entry_context_menu(
             "📦 ZIP に圧縮".to_string()
         };
         if ui.button(compress_label).clicked() {
-            state.actions.deferred_file_op = Some(FileOpAction::CompressToZip(target_paths.clone()));
+            state.actions.deferred_file_op =
+                Some(FileOpAction::CompressToZip(target_paths.clone()));
             ui.close();
         }
 
@@ -435,7 +436,10 @@ fn show_entry_context_menu(
                 ui.close();
             }
             if ui.button("親フォルダのパスをコピー").clicked() {
-                ctx.copy_text(format_paths_for_copy(&target_paths, PathCopyKind::ParentDir));
+                ctx.copy_text(format_paths_for_copy(
+                    &target_paths,
+                    PathCopyKind::ParentDir,
+                ));
                 ui.close();
             }
             if ui.button("POSIX 形式 (/) でコピー").clicked() {
@@ -451,12 +455,12 @@ fn show_entry_context_menu(
             ui.close();
         }
         if ui.button("🗑 ゴミ箱へ移動 (Del)").clicked() {
-            state.actions.deferred_file_op = Some(FileOpAction::DeleteToTrash(target_paths.clone()));
+            state.actions.deferred_file_op =
+                Some(FileOpAction::DeleteToTrash(target_paths.clone()));
             ui.close();
         }
         if ui.button("⚠ 完全に削除 (Shift+Del)").clicked() {
-            state.actions.deferred_file_op =
-                Some(FileOpAction::DeletePermanently(target_paths));
+            state.actions.deferred_file_op = Some(FileOpAction::DeletePermanently(target_paths));
             ui.close();
         }
     });

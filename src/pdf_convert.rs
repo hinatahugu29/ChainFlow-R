@@ -1,3 +1,4 @@
+use crate::runtime::Runtime;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -6,7 +7,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use crate::runtime::Runtime;
 
 use crate::types::AppMessage;
 
@@ -179,20 +179,23 @@ fn convert_with_libreoffice(
             .map_err(|e| format!("一時ファイルの作成に失敗しました: {}", e))?;
 
         let mut cmd = Command::new(soffice);
-        cmd.arg(format!("-env:UserInstallation={}", path_to_file_url(&profile_dir)))
-            .args([
-                "--headless",
-                "--norestore",
-                "--nolockcheck",
-                "--convert-to",
-                "pdf",
-                "--outdir",
-            ])
-            .arg(&out_dir)
-            .arg(src)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file));
+        cmd.arg(format!(
+            "-env:UserInstallation={}",
+            path_to_file_url(&profile_dir)
+        ))
+        .args([
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+        ])
+        .arg(&out_dir)
+        .arg(src)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -363,7 +366,9 @@ impl Iterator for OfficeSupervisor {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if self.cancel.load(Ordering::Relaxed) {
-                        let since = *self.cancel_since.get_or_insert_with(std::time::Instant::now);
+                        let since = *self
+                            .cancel_since
+                            .get_or_insert_with(std::time::Instant::now);
                         if since.elapsed() >= self.cancel_grace {
                             self.kill_all();
                             return None;
@@ -802,13 +807,33 @@ mod tests {
         let Some(dir) = std::env::var_os("CHAINFLOW_PDF_TEST_DIR").map(PathBuf::from) else {
             return;
         };
-        let names = ["plain.docx", "pw.docx", "plain.xlsx", "pw.xlsx", "plain.pptx", "pw.pptx"];
-        let paths: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).filter(|p| p.exists()).collect();
+        let names = [
+            "plain.docx",
+            "pw.docx",
+            "plain.xlsx",
+            "pw.xlsx",
+            "plain.pptx",
+            "pw.pptx",
+        ];
+        let paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| dir.join(n))
+            .filter(|p| p.exists())
+            .collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
-        spawn_convert_to_pdf(&Runtime::new().unwrap(), tx, 1, Arc::new(AtomicBool::new(false)), paths);
+        spawn_convert_to_pdf(
+            &Runtime::new().unwrap(),
+            tx,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            paths,
+        );
         let errors = loop {
-            match rx.recv_timeout(std::time::Duration::from_secs(240)).expect("timed out") {
+            match rx
+                .recv_timeout(std::time::Duration::from_secs(240))
+                .expect("timed out")
+            {
                 AppMessage::FileOperationFinished { errors, .. } => break errors,
                 _ => continue,
             }
@@ -816,10 +841,17 @@ mod tests {
         eprintln!("elapsed {:?}, errors: {:#?}", started.elapsed(), errors);
         for n in ["plain.docx", "plain.xlsx", "plain.pptx"] {
             if dir.join(n).exists() {
-                assert!(dir.join(n).with_extension("pdf").exists(), "{} の PDF がない", n);
+                assert!(
+                    dir.join(n).with_extension("pdf").exists(),
+                    "{} の PDF がない",
+                    n
+                );
             }
         }
-        let protected = names.iter().filter(|n| n.starts_with("pw") && dir.join(n).exists()).count();
+        let protected = names
+            .iter()
+            .filter(|n| n.starts_with("pw") && dir.join(n).exists())
+            .count();
         assert_eq!(errors.len(), protected, "{:?}", errors);
     }
 
@@ -834,8 +866,13 @@ mod tests {
         };
         let dst = dir.join("plain_lo.pdf");
         let _ = std::fs::remove_file(&dst);
-        convert_with_libreoffice(&soffice, &dir.join("plain.docx"), &dst, &AtomicBool::new(false))
-            .unwrap();
+        convert_with_libreoffice(
+            &soffice,
+            &dir.join("plain.docx"),
+            &dst,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(dst.exists());
         // 中止フラグが立っていれば即座にキャンセル扱いで返る
         let cancelled = convert_with_libreoffice(
@@ -883,7 +920,11 @@ mod tests {
         let mut sup = OfficeSupervisor::new(child, stdout, Arc::new(AtomicBool::new(false)));
 
         // PowerShell の起動は遅いことがあるので、最初の出力を受け取ってから短い待ち時間にする
-        assert_eq!(sup.next().as_deref(), Some("OK:0"), "PID lines are consumed internally");
+        assert_eq!(
+            sup.next().as_deref(),
+            Some("OK:0"),
+            "PID lines are consumed internally"
+        );
         sup.idle_timeout = std::time::Duration::from_secs(2);
         let started = std::time::Instant::now();
         assert_eq!(sup.next(), None);
@@ -939,10 +980,22 @@ mod tests {
 
     #[test]
     fn detects_office_extensions_case_insensitively() {
-        assert_eq!(detect_office_kind(Path::new("a.DOCX")), Some(OfficeKind::Word));
-        assert_eq!(detect_office_kind(Path::new("b.xls")), Some(OfficeKind::Excel));
-        assert_eq!(detect_office_kind(Path::new("c.XLSM")), Some(OfficeKind::Excel));
-        assert_eq!(detect_office_kind(Path::new("d.pptx")), Some(OfficeKind::PowerPoint));
+        assert_eq!(
+            detect_office_kind(Path::new("a.DOCX")),
+            Some(OfficeKind::Word)
+        );
+        assert_eq!(
+            detect_office_kind(Path::new("b.xls")),
+            Some(OfficeKind::Excel)
+        );
+        assert_eq!(
+            detect_office_kind(Path::new("c.XLSM")),
+            Some(OfficeKind::Excel)
+        );
+        assert_eq!(
+            detect_office_kind(Path::new("d.pptx")),
+            Some(OfficeKind::PowerPoint)
+        );
         assert_eq!(detect_office_kind(Path::new("e.pdf")), None);
         assert_eq!(detect_office_kind(Path::new("f.txt")), None);
     }

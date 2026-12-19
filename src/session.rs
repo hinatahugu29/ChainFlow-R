@@ -200,7 +200,9 @@ pub fn restore_single_tab(ts: TabSession, next_lane_id: &mut usize) -> Option<Ta
         }
         if lane.columns.is_empty() {
             lane.columns
-                .push(Column::new(vec![Section::new(PathBuf::from(&ls.path_input))]));
+                .push(Column::new(vec![Section::new(PathBuf::from(
+                    &ls.path_input,
+                ))]));
             lane.selected_paths.push(HashSet::new());
         }
         lanes.push(lane);
@@ -234,9 +236,7 @@ pub fn build_app_session(
     }
 }
 
-pub fn restore_tabs_from_session(
-    session: AppSession,
-) -> Option<RestoredSession> {
+pub fn restore_tabs_from_session(session: AppSession) -> Option<RestoredSession> {
     let tab_count = session.tabs.len();
     let recent_paths = session.recent_paths;
     let show_preview = session.show_preview;
@@ -252,15 +252,15 @@ pub fn restore_tabs_from_session(
     if tabs.is_empty() {
         None
     } else {
-        let active = session.active_tab_idx.min(tab_count.saturating_sub(1)).min(tabs.len() - 1);
+        let active = session
+            .active_tab_idx
+            .min(tab_count.saturating_sub(1))
+            .min(tabs.len() - 1);
         Some((tabs, active, next_lane_id, recent_paths, show_preview))
     }
 }
 
-pub fn load_tabs_or_default(
-    session_path: &Path,
-    default_root: PathBuf,
-) -> RestoredSession {
+pub fn load_tabs_or_default(session_path: &Path, default_root: PathBuf) -> RestoredSession {
     if let Some(session) = read_json_file::<AppSession>(session_path) {
         if let Some(restored) = restore_tabs_from_session(session) {
             return restored;
@@ -268,7 +268,11 @@ pub fn load_tabs_or_default(
     }
 
     let mut next_lane_id = 0;
-    let tabs = vec![Tab::new("Home".to_string(), default_root, &mut next_lane_id)];
+    let tabs = vec![Tab::new(
+        "Home".to_string(),
+        default_root,
+        &mut next_lane_id,
+    )];
     (tabs, 0, next_lane_id, Vec::new(), true)
 }
 
@@ -305,7 +309,10 @@ mod tests {
         assert_eq!(restored_tabs[0].name, "Work");
         assert_eq!(restored_tabs[0].lanes[0].path_input, "C:\\Work");
         assert_eq!(restored_tabs[0].lanes[0].columns.len(), 1);
-        assert_eq!(restored_tabs[0].bucket, vec![PathBuf::from("C:\\Work\\item.txt")]);
+        assert_eq!(
+            restored_tabs[0].bucket,
+            vec![PathBuf::from("C:\\Work\\item.txt")]
+        );
         assert_eq!(restored_recent, recent);
         assert!(!restored_preview);
     }

@@ -264,7 +264,8 @@ pub fn handle_global_shortcuts(
 
     // Ctrl+V の押下状態は毎フレーム追従させる（早期 return より前に行う）
     let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-    let ctrl_v_pressed = crate::drag_handler::poll_ctrl_v(&mut app.ctrl_v_was_down) && window_focused;
+    let ctrl_v_pressed =
+        crate::drag_handler::poll_ctrl_v(&mut app.ctrl_v_was_down) && window_focused;
 
     // コマンドパレット / 検索パレット / セッション保存（常に有効）
     if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
@@ -333,7 +334,10 @@ pub fn handle_global_shortcuts(
     if ctx.input_mut(|i| {
         i.modifiers.ctrl
             && i.modifiers.shift
-            && i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab)
+            && i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Tab,
+            )
     }) {
         app.prev_tab();
         return;
@@ -857,7 +861,11 @@ mod tests {
         let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
         assert!(is_ctrl_shift_c(&key(egui::Key::C, true, ctrl_shift)));
         assert!(!is_ctrl_shift_c(&key(egui::Key::C, false, ctrl_shift)));
-        assert!(!is_ctrl_shift_c(&key(egui::Key::C, true, egui::Modifiers::CTRL)));
+        assert!(!is_ctrl_shift_c(&key(
+            egui::Key::C,
+            true,
+            egui::Modifiers::CTRL
+        )));
         assert!(!is_ctrl_shift_c(&key(egui::Key::X, true, ctrl_shift)));
 
         let input = ClipboardInput {
@@ -866,7 +874,10 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        assert_eq!(interpret_clipboard_input(input), vec![ClipboardShortcut::CopyPaths]);
+        assert_eq!(
+            interpret_clipboard_input(input),
+            vec![ClipboardShortcut::CopyPaths]
+        );
     }
 
     use super::*;
@@ -876,25 +887,46 @@ mod tests {
         let base = ClipboardInput::default();
         // Ctrl+C / Ctrl+Shift+C
         assert_eq!(
-            interpret_clipboard_input(ClipboardInput { copy: true, ctrl: true, ..base }),
+            interpret_clipboard_input(ClipboardInput {
+                copy: true,
+                ctrl: true,
+                ..base
+            }),
             vec![ClipboardShortcut::CopyFiles]
         );
         assert_eq!(
-            interpret_clipboard_input(ClipboardInput { copy: true, ctrl: true, shift: true, ..base }),
+            interpret_clipboard_input(ClipboardInput {
+                copy: true,
+                ctrl: true,
+                shift: true,
+                ..base
+            }),
             vec![ClipboardShortcut::CopyPaths]
         );
         // Ctrl+X は切り取り、Shift+Delete（Windows では Cut イベント）は完全削除
         assert_eq!(
-            interpret_clipboard_input(ClipboardInput { cut: true, ctrl: true, ..base }),
+            interpret_clipboard_input(ClipboardInput {
+                cut: true,
+                ctrl: true,
+                ..base
+            }),
             vec![ClipboardShortcut::CutFiles]
         );
         assert_eq!(
-            interpret_clipboard_input(ClipboardInput { cut: true, shift: true, ..base }),
+            interpret_clipboard_input(ClipboardInput {
+                cut: true,
+                shift: true,
+                ..base
+            }),
             vec![ClipboardShortcut::DeletePermanently]
         );
         // Ctrl+V（Paste イベントまたはキー状態の検知）
         assert_eq!(
-            interpret_clipboard_input(ClipboardInput { paste: true, ctrl: true, ..base }),
+            interpret_clipboard_input(ClipboardInput {
+                paste: true,
+                ctrl: true,
+                ..base
+            }),
             vec![ClipboardShortcut::Paste]
         );
         assert!(interpret_clipboard_input(base).is_empty());
@@ -904,8 +936,12 @@ mod tests {
     fn tabs_with_selection(left: bool, right: bool) -> Vec<crate::lane::Tab> {
         use std::collections::HashSet;
         let mut lane = Lane::new(0, PathBuf::from(r"C:\Work"));
-        lane.columns.push(Column::new(vec![Section::new(PathBuf::from(r"C:\Work"))]));
-        lane.columns.push(Column::new(vec![Section::new(PathBuf::from(r"C:\Work\Proj"))]));
+        lane.columns
+            .push(Column::new(vec![Section::new(PathBuf::from(r"C:\Work"))]));
+        lane.columns
+            .push(Column::new(vec![Section::new(PathBuf::from(
+                r"C:\Work\Proj",
+            ))]));
         let mut l = HashSet::new();
         if left {
             l.insert(PathBuf::from(r"C:\Work\Proj"));

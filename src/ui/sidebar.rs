@@ -78,7 +78,11 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui
                         let fav = &app.quick_access.favorites[i];
                         (fav.name.clone(), fav.path.clone())
                     };
-                    let icon = if app.cached_is_dir(&fav_path) { "📁" } else { "📌" };
+                    let icon = if app.cached_is_dir(&fav_path) {
+                        "📁"
+                    } else {
+                        "📌"
+                    };
                     let label_text = format!("{} {}", icon, fav_name);
 
                     if app.fav_drop_target_idx == Some(i) && app.fav_drag_idx.is_some() {
@@ -116,9 +120,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui
                         qa_action = Some(fav_path.clone());
                     }
 
-                    if resp.dragged()
-                        && app.fav_drag_idx.is_none()
-                        && app.dragging_paths.is_none()
+                    if resp.dragged() && app.fav_drag_idx.is_none() && app.dragging_paths.is_none()
                     {
                         app.fav_drag_idx = Some(i);
                     }
@@ -210,11 +212,7 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui
                 ui.add_space(2.0);
 
                 if bucket_items.is_empty() {
-                    ui.label(
-                        egui::RichText::new("  (Alt+Click で収集)")
-                            .weak()
-                            .italics(),
-                    );
+                    ui.label(egui::RichText::new("  (Alt+Click で収集)").weak().italics());
                 } else {
                     ui.horizontal(|ui| {
                         if ui
@@ -260,7 +258,9 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui
                             let nav = if is_dir {
                                 path.clone()
                             } else {
-                                path.parent().map(PathBuf::from).unwrap_or_else(|| path.clone())
+                                path.parent()
+                                    .map(PathBuf::from)
+                                    .unwrap_or_else(|| path.clone())
                             };
                             qa_action = Some(nav);
                         }
@@ -320,25 +320,27 @@ pub fn show_sidebar(app: &mut FilerApp, ctx: &egui::Context, root: &mut egui::Ui
         app.fav_drop_target_idx = None;
     }
 
-    if app.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down())
-        && app.sidebar_drop_hover {
-            if let Some(paths) = app.dragging_paths.take() {
-                for path in paths {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
-                    if !app.quick_access.favorites.iter().any(|f| f.path == path) {
-                        app.quick_access
-                            .favorites
-                            .push(QuickAccessItem { name, path });
-                        fav_changed = true;
-                    }
+    if app.dragging_paths.is_some()
+        && !ctx.input(|i| i.pointer.any_down())
+        && app.sidebar_drop_hover
+    {
+        if let Some(paths) = app.dragging_paths.take() {
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string();
+                if !app.quick_access.favorites.iter().any(|f| f.path == path) {
+                    app.quick_access
+                        .favorites
+                        .push(QuickAccessItem { name, path });
+                    fav_changed = true;
                 }
             }
-            app.sidebar_drop_hover = false;
         }
+        app.sidebar_drop_hover = false;
+    }
 
     if fav_changed {
         app.quick_access.save();

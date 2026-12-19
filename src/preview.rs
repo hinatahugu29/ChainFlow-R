@@ -1,3 +1,4 @@
+use crate::runtime::Runtime;
 use calamine::{open_workbook_auto, Data, Reader};
 use eframe::egui;
 use std::collections::HashSet;
@@ -8,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
-use crate::runtime::Runtime;
 use zip::ZipArchive;
 
 use crate::archive::decode_zip_entry_name;
@@ -180,7 +180,8 @@ impl PreviewCache {
 
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.latest_generation.store(self.generation, Ordering::Relaxed);
+        self.latest_generation
+            .store(self.generation, Ordering::Relaxed);
         self.current_path = None;
         self.content = Arc::new(PreviewContent::Empty);
         self.thumb_texture = None;
@@ -618,7 +619,8 @@ struct StreamingGrid {
 
 impl StreamingGrid {
     fn new(start: (u32, u32), end: (u32, u32)) -> Self {
-        let declared = (end.0 > start.0 || end.1 > start.1 || start != (0, 0)).then_some((start, end));
+        let declared =
+            (end.0 > start.0 || end.1 > start.1 || start != (0, 0)).then_some((start, end));
         Self {
             declared,
             origin: declared.map(|(s, _)| s),
@@ -951,22 +953,38 @@ mod tests {
             zw.start_file(name, opt).unwrap();
             zw.write_all(body.as_bytes()).unwrap();
         };
-        let mut ct = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#);
-        let mut wb = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#);
-        let mut rels = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#);
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
+        );
+        let mut wb = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        let mut rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
         for (i, (name, cells)) in sheets.iter().enumerate() {
             let n = i + 1;
             ct.push_str(&format!(r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#));
-            wb.push_str(&format!(r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#));
+            wb.push_str(&format!(
+                r#"<sheet name="{name}" sheetId="{n}" r:id="rId{n}"/>"#
+            ));
             rels.push_str(&format!(r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#));
             let rows: String = cells
                 .iter()
                 .enumerate()
-                .map(|(r, v)| format!(r#"<row r="{0}"><c r="A{0}" t="inlineStr"><is><t>{1}</t></is></c></row>"#, r + 1, v))
+                .map(|(r, v)| {
+                    format!(
+                        r#"<row r="{0}"><c r="A{0}" t="inlineStr"><is><t>{1}</t></is></c></row>"#,
+                        r + 1,
+                        v
+                    )
+                })
                 .collect();
             put(
                 &format!("xl/worksheets/sheet{n}.xml"),
-                format!(r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+                ),
             );
         }
         ct.push_str("</Types>");
@@ -992,7 +1010,10 @@ mod tests {
             PreviewContent::Table { sheets, .. } => {
                 assert_eq!(sheets[0].rows.len(), MAX_TABLE_ROWS);
                 assert_eq!(sheets[0].rows[0], vec!["v0".to_string()]);
-                assert_eq!(sheets[0].rows[MAX_TABLE_ROWS - 1], vec![format!("v{}", MAX_TABLE_ROWS - 1)]);
+                assert_eq!(
+                    sheets[0].rows[MAX_TABLE_ROWS - 1],
+                    vec![format!("v{}", MAX_TABLE_ROWS - 1)]
+                );
             }
             other => panic!("unexpected: {:?}", other),
         }
@@ -1006,13 +1027,22 @@ mod tests {
         assert!(g.push((1, 1), &Data::String("h1".into())));
         assert!(g.push((1, 3), &Data::String("h3".into())));
         assert!(g.push((3, 2), &Data::Int(7)));
-        assert!(!g.push((1 + MAX_TABLE_ROWS as u32, 1), &Data::Int(1)), "stops past preview rows");
+        assert!(
+            !g.push((1 + MAX_TABLE_ROWS as u32, 1), &Data::Int(1)),
+            "stops past preview rows"
+        );
         let sheet = g.into_sheet("s".into());
         assert_eq!(sheet.total_rows, 99_999);
         assert_eq!(sheet.total_cols, 5);
-        assert_eq!(sheet.rows[0], vec!["h1".to_string(), String::new(), "h3".to_string()]);
+        assert_eq!(
+            sheet.rows[0],
+            vec!["h1".to_string(), String::new(), "h3".to_string()]
+        );
         assert_eq!(sheet.rows[1], vec![String::new(); 3]);
-        assert_eq!(sheet.rows[2], vec![String::new(), "7".to_string(), String::new()]);
+        assert_eq!(
+            sheet.rows[2],
+            vec![String::new(), "7".to_string(), String::new()]
+        );
     }
 
     #[test]
@@ -1036,15 +1066,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chainflow_r_xlsx_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("book.xlsx");
-        write_test_xlsx(&path, &[("一枚目", &["a1", "a2"]), ("二枚目", &["b1", "b2", "b3"])]);
+        write_test_xlsx(
+            &path,
+            &[("一枚目", &["a1", "a2"]), ("二枚目", &["b1", "b2", "b3"])],
+        );
 
         // 最初のシートだけが読み込まれ、2 枚目は名前だけ
         match read_excel_preview(&path) {
-            PreviewContent::Table { sheets, active_sheet } => {
+            PreviewContent::Table {
+                sheets,
+                active_sheet,
+            } => {
                 assert_eq!(active_sheet, 0);
                 assert_eq!(sheets.len(), 2);
                 assert!(sheets[0].loaded);
-                assert_eq!(sheets[0].rows, vec![vec!["a1".to_string()], vec!["a2".to_string()]]);
+                assert_eq!(
+                    sheets[0].rows,
+                    vec![vec!["a1".to_string()], vec!["a2".to_string()]]
+                );
                 assert_eq!(sheets[1].name, "二枚目");
                 assert!(!sheets[1].loaded);
                 assert!(sheets[1].rows.is_empty());
@@ -1066,7 +1105,11 @@ mod tests {
         cache.set_active_sheet(1, &rt, &ctx);
         loop {
             cache.poll();
-            if let PreviewContent::Table { sheets, active_sheet } = &*cache.content() {
+            if let PreviewContent::Table {
+                sheets,
+                active_sheet,
+            } = &*cache.content()
+            {
                 assert_eq!(*active_sheet, 1);
                 if sheets[1].loaded {
                     assert_eq!(sheets[1].total_rows, 3);

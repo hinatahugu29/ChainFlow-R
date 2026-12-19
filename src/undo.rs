@@ -1,7 +1,7 @@
+use crate::runtime::Runtime;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use crate::runtime::Runtime;
 
 use crate::file_ops;
 use crate::types::AppMessage;
@@ -71,11 +71,7 @@ pub struct UndoOutcome {
     pub restored: Vec<PathBuf>,
 }
 
-fn restore_overwritten(
-    path: &Path,
-    overwritten: &Overwritten,
-    out: &mut UndoOutcome,
-) -> bool {
+fn restore_overwritten(path: &Path, overwritten: &Overwritten, out: &mut UndoOutcome) -> bool {
     if !overwritten.paths.iter().any(|p| p == path) {
         return false;
     }
@@ -85,7 +81,8 @@ fn restore_overwritten(
             true
         }
         Err(e) => {
-            out.errors.push(format!("上書き前の項目を戻せませんでした: {}", e));
+            out.errors
+                .push(format!("上書き前の項目を戻せませんでした: {}", e));
             false
         }
     }
@@ -136,7 +133,8 @@ pub fn execute_undo_record(record: &UndoRecord) -> UndoOutcome {
                 affected.insert(p.to_path_buf());
             }
             if !to.exists() {
-                out.errors.push(format!("元に戻す対象が見つかりません: {}", to.display()));
+                out.errors
+                    .push(format!("元に戻す対象が見つかりません: {}", to.display()));
             } else if from.exists() && !file_ops::same_path(from, to) {
                 // 大文字小文字だけのリネームは from と to が同じ実体なので衝突扱いしない
                 out.errors.push(format!(
@@ -198,20 +196,24 @@ pub fn execute_undo_record(record: &UndoRecord) -> UndoOutcome {
 
 pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
     let tx_panic = tx.clone();
-    rt.spawn_long("undo", move || {
-        let _pause = crate::dir_watcher::pause_watching();
-        let out = execute_undo_record(&record);
-        let ok = out.errors.is_empty();
-        let _ = tx.send(AppMessage::FileOperationFinished {
-            op_id: None,
-            affected_dirs: out.affected,
-            removed_paths: out.removed,
-            restored_paths: out.restored,
-            errors: out.errors,
-            undo_record: None,
-        });
-        let _ = tx.send(AppMessage::UndoCompleted { ok });
-    }, crate::file_ops::finish_on_panic(tx_panic, None));
+    rt.spawn_long(
+        "undo",
+        move || {
+            let _pause = crate::dir_watcher::pause_watching();
+            let out = execute_undo_record(&record);
+            let ok = out.errors.is_empty();
+            let _ = tx.send(AppMessage::FileOperationFinished {
+                op_id: None,
+                affected_dirs: out.affected,
+                removed_paths: out.removed,
+                restored_paths: out.restored,
+                errors: out.errors,
+                undo_record: None,
+            });
+            let _ = tx.send(AppMessage::UndoCompleted { ok });
+        },
+        crate::file_ops::finish_on_panic(tx_panic, None),
+    );
 }
 
 #[cfg(test)]
@@ -219,11 +221,8 @@ mod tests {
     use super::*;
 
     fn make_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "chainflow_r_undo_{}_{}",
-            label,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chainflow_r_undo_{}_{}", label, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -295,8 +294,14 @@ mod tests {
         std::fs::write(&dst, "old").unwrap();
 
         let mut trashed = Vec::new();
-        file_ops::move_to_exact_path_tracked(&src, &dst, &AtomicBool::new(false), &mut |_| {}, &mut trashed)
-            .unwrap();
+        file_ops::move_to_exact_path_tracked(
+            &src,
+            &dst,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut trashed,
+        )
+        .unwrap();
         assert_eq!(trashed, vec![dst.clone()]);
         let rec = UndoRecord::Move {
             pairs: vec![(src.clone(), dst.clone())],
@@ -309,7 +314,10 @@ mod tests {
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         assert_eq!(std::fs::read_to_string(&src).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old");
-        assert!(out.removed.is_empty(), "dst still exists, must not be hidden");
+        assert!(
+            out.removed.is_empty(),
+            "dst still exists, must not be hidden"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -343,7 +351,11 @@ mod tests {
         );
         let record = loop {
             match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
-                AppMessage::FileOperationFinished { undo_record, errors, .. } => {
+                AppMessage::FileOperationFinished {
+                    undo_record,
+                    errors,
+                    ..
+                } => {
                     assert!(errors.is_empty(), "{:?}", errors);
                     break undo_record.expect("overwrite copy should be undoable");
                 }

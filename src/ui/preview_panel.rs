@@ -98,13 +98,7 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                 );
                 ui.separator();
 
-                let col_count = sheet
-                    .rows
-                    .iter()
-                    .map(|r| r.len())
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
+                let col_count = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                 egui::ScrollArea::both()
                     .id_salt(("preview_table", active_sheet))
                     .show(ui, |ui| {
@@ -157,7 +151,9 @@ fn render_preview_body(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut FilerAp
                     for entry in entries.iter() {
                         ui.horizontal(|ui| {
                             let icon = if entry.is_dir { "📁" } else { "📄" };
-                            ui.label(egui::RichText::new(format!("{} {}", icon, entry.name)).small());
+                            ui.label(
+                                egui::RichText::new(format!("{} {}", icon, entry.name)).small(),
+                            );
                             if !entry.is_dir {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -212,7 +208,11 @@ pub fn show_preview_panel(app: &mut FilerApp, ctx: &egui::Context, root: &mut eg
                 ui.horizontal(|ui| {
                     ui.heading("📄 Preview");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("❌").on_hover_text("プレビューを閉じる (Alt+P)").clicked() {
+                        if ui
+                            .button("❌")
+                            .on_hover_text("プレビューを閉じる (Alt+P)")
+                            .clicked()
+                        {
                             close_clicked = true;
                         }
                     });

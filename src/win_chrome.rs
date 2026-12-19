@@ -29,7 +29,10 @@ pub fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
 
 /// 外部 OLE ドラッグ中でも正確なクライアント領域内ポインタ位置（egui 論理座標）を取得する
 #[cfg(windows)]
-pub fn cursor_pos_in_window(hwnd_raw: isize, ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+pub fn cursor_pos_in_window(
+    hwnd_raw: isize,
+    ctx: &eframe::egui::Context,
+) -> Option<eframe::egui::Pos2> {
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -38,7 +41,10 @@ pub fn cursor_pos_in_window(hwnd_raw: isize, ctx: &eframe::egui::Context) -> Opt
         return ctx.pointer_latest_pos();
     }
     let mut pt = POINT::default();
-    let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(HWND(hwnd_raw as *mut core::ffi::c_void), &mut pt).as_bool() };
+    let ok = unsafe {
+        GetCursorPos(&mut pt).is_ok()
+            && ScreenToClient(HWND(hwnd_raw as *mut core::ffi::c_void), &mut pt).as_bool()
+    };
     if !ok {
         return ctx.pointer_latest_pos();
     }
@@ -47,7 +53,10 @@ pub fn cursor_pos_in_window(hwnd_raw: isize, ctx: &eframe::egui::Context) -> Opt
 }
 
 #[cfg(not(windows))]
-pub fn cursor_pos_in_window(_hwnd_raw: isize, ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+pub fn cursor_pos_in_window(
+    _hwnd_raw: isize,
+    ctx: &eframe::egui::Context,
+) -> Option<eframe::egui::Pos2> {
     ctx.pointer_latest_pos()
 }
 

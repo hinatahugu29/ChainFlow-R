@@ -56,7 +56,9 @@ fn start_pool(name: &str, count: usize) -> std::io::Result<Sender<Job>> {
                 match job {
                     Ok(task) => {
                         if !run_catching(task) {
-                            crate::applog::error("バックグラウンド処理でパニックが発生しました（スレッドは継続）");
+                            crate::applog::error(
+                                "バックグラウンド処理でパニックが発生しました（スレッドは継続）",
+                            );
                         }
                     }
                     Err(_) => break,
@@ -89,7 +91,10 @@ impl Runtime {
         F: FnOnce() + Send + 'static,
     {
         if let Err(e) = self.local_tx.send(Box::new(f)) {
-            crate::applog::error(&format!("ワーカープールへジョブを投入できませんでした: {}", e));
+            crate::applog::error(&format!(
+                "ワーカープールへジョブを投入できませんでした: {}",
+                e
+            ));
         }
     }
 
@@ -100,7 +105,10 @@ impl Runtime {
     {
         if crate::file_ops::is_network_path(path) {
             if let Err(e) = self.network_tx.send(Box::new(f)) {
-                crate::applog::error(&format!("ネットワーク用プールへジョブを投入できませんでした: {}", e));
+                crate::applog::error(&format!(
+                    "ネットワーク用プールへジョブを投入できませんでした: {}",
+                    e
+                ));
             }
         } else {
             self.spawn_blocking(f);
@@ -173,9 +181,13 @@ mod tests {
     fn long_job_panic_invokes_handler() {
         let rt = Runtime::with_workers(1).expect("pool");
         let (tx, rx) = mpsc::channel();
-        rt.spawn_long("test", || panic!("boom"), move || {
-            let _ = tx.send("panicked");
-        });
+        rt.spawn_long(
+            "test",
+            || panic!("boom"),
+            move || {
+                let _ = tx.send("panicked");
+            },
+        );
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(5)),
             Ok("panicked")
@@ -191,7 +203,10 @@ mod tests {
         for _ in 0..4 {
             let r = release_rx.clone();
             rt.spawn_for_path(Path::new(r"\\offline-nas\share"), move || {
-                let _ = r.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+                let _ = r
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
             });
         }
         let (tx, rx) = mpsc::channel();

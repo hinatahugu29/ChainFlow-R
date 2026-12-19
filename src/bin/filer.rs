@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-use chainflow_r::runtime::Runtime;
 use chainflow_r::app::FilerApp;
+use chainflow_r::runtime::Runtime;
 use chainflow_r::win_chrome;
+use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     chainflow_r::applog::install_panic_hook();
@@ -31,7 +31,11 @@ fn main() -> eframe::Result<()> {
             visuals.window_corner_radius = 8.into();
             cc.egui_ctx.set_visuals(visuals);
 
-            Ok(Box::new(FilerApp::new_with_initial_path(cc, rt, initial_path)))
+            Ok(Box::new(FilerApp::new_with_initial_path(
+                cc,
+                rt,
+                initial_path,
+            )))
         }),
     )
 }

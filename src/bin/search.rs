@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
 use chainflow_r::search::SearchApp;
 use chainflow_r::ui::theme::setup_fonts;
 use chainflow_r::win_chrome;
+use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     chainflow_r::applog::install_panic_hook();

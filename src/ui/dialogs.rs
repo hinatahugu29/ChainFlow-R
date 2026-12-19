@@ -55,8 +55,16 @@ fn show_conflict_dialog(app: &mut FilerApp, ctx: &egui::Context) {
                             ui.end_row();
 
                             ui.label("種類");
-                            ui.label(if conflict.src.is_dir { "フォルダ" } else { "ファイル" });
-                            ui.label(if conflict.dst.is_dir { "フォルダ" } else { "ファイル" });
+                            ui.label(if conflict.src.is_dir {
+                                "フォルダ"
+                            } else {
+                                "ファイル"
+                            });
+                            ui.label(if conflict.dst.is_dir {
+                                "フォルダ"
+                            } else {
+                                "ファイル"
+                            });
                             ui.end_row();
 
                             ui.label("サイズ");
@@ -157,25 +165,25 @@ fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
             let single_parent = paths.iter().all(|p| p.parent() == first_parent);
             if single_parent {
                 if let Some(parent) = first_parent {
-                    ui.label(
-                        egui::RichText::new(format!("場所: {}", parent.display())).weak(),
-                    );
+                    ui.label(egui::RichText::new(format!("場所: {}", parent.display())).weak());
                 }
             }
 
-            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                for p in paths.iter().take(20) {
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("(不明)");
-                    if single_parent {
-                        ui.label(name);
-                    } else {
-                        ui.label(p.display().to_string());
+            egui::ScrollArea::vertical()
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    for p in paths.iter().take(20) {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("(不明)");
+                        if single_parent {
+                            ui.label(name);
+                        } else {
+                            ui.label(p.display().to_string());
+                        }
                     }
-                }
-                if paths.len() > 20 {
-                    ui.weak(format!("... 他 {} 件", paths.len() - 20));
-                }
-            });
+                    if paths.len() > 20 {
+                        ui.weak(format!("... 他 {} 件", paths.len() - 20));
+                    }
+                });
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -294,9 +302,7 @@ fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(
-                        egui::RichText::new("中断して終了").color(egui::Color32::LIGHT_RED),
-                    )
+                    .button(egui::RichText::new("中断して終了").color(egui::Color32::LIGHT_RED))
                     .clicked()
                 {
                     abort_and_close = true;

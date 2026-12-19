@@ -1,3 +1,4 @@
+use crate::runtime::Runtime;
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -5,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::runtime::Runtime;
 
 use crate::archive;
 use crate::dir_cache::DirCache;
@@ -143,7 +143,10 @@ impl FilerApp {
         let drives = session::collect_drives();
         let external_tools = tools::load_external_tools(&session::config_path(tools::TOOLS_FILE));
         let (tabs, active_tab_idx, next_lane_id, recent_paths, show_preview) =
-            session::load_tabs_or_default(&session::config_path(session::SESSION_FILE), default_root);
+            session::load_tabs_or_default(
+                &session::config_path(session::SESSION_FILE),
+                default_root,
+            );
 
         let mut app = Self {
             tabs,
@@ -724,7 +727,9 @@ impl FilerApp {
                         });
                         let target_dir = match entry {
                             Some(e) if e.is_dir => Some(path.clone()),
-                            Some(e) if e.resolved_dir_target.is_some() => e.resolved_dir_target.clone(),
+                            Some(e) if e.resolved_dir_target.is_some() => {
+                                e.resolved_dir_target.clone()
+                            }
                             Some(_) if is_lnk_path(&path) => {
                                 // 後追い解決で見つからなかった（リンク先が切断中の NAS 等）ショートカット。
                                 // ここで同期解決すると UI が固まるため、裏で解決し、フォルダなら開き直す
@@ -747,10 +752,8 @@ impl FilerApp {
                     // フォルダが選ばれた時だけ右ペインを更新する。
                     // ファイル選択や選択解除時は、既に開いている右ペインを消さずに維持する。
                     if !new_dirs.is_empty() {
-                        let same_as_existing = lane
-                            .columns
-                            .get(col_idx + 1)
-                            .is_some_and(|next_col| {
+                        let same_as_existing =
+                            lane.columns.get(col_idx + 1).is_some_and(|next_col| {
                                 next_col.sections.len() == new_dirs.len()
                                     && next_col
                                         .sections
@@ -809,7 +812,9 @@ impl FilerApp {
             .active_lane_idx
             .zip(self.active_col_idx)
             .unwrap_or_else(|| {
-                let l = tab.last_active_lane_idx.min(tab.lanes.len().saturating_sub(1));
+                let l = tab
+                    .last_active_lane_idx
+                    .min(tab.lanes.len().saturating_sub(1));
                 (l, 0)
             });
         tab.lanes
@@ -866,8 +871,9 @@ impl FilerApp {
                         }
                     } else if tab.lanes.len() > 1 {
                         tab.lanes.remove(l_idx);
-                        tab.last_active_lane_idx =
-                            tab.last_active_lane_idx.min(tab.lanes.len().saturating_sub(1));
+                        tab.last_active_lane_idx = tab
+                            .last_active_lane_idx
+                            .min(tab.lanes.len().saturating_sub(1));
                     }
                 }
                 tab.update_name();
@@ -891,7 +897,9 @@ impl FilerApp {
                             let known: HashMap<&Path, &PathBuf> = prev
                                 .iter()
                                 .filter_map(|e| {
-                                    e.resolved_dir_target.as_ref().map(|t| (e.path.as_path(), t))
+                                    e.resolved_dir_target
+                                        .as_ref()
+                                        .map(|t| (e.path.as_path(), t))
                                 })
                                 .collect();
                             if !known.is_empty() {
@@ -1106,7 +1114,12 @@ impl FilerApp {
         }
     }
 
-    pub fn start_transfer(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, action: ClipboardAction) {
+    pub fn start_transfer(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        action: ClipboardAction,
+    ) {
         self.start_transfer_inner(paths, dest_dir, action, false);
     }
 
@@ -1206,12 +1219,9 @@ impl FilerApp {
                         rename_target,
                     } => {
                         if let Some(res) = pending.apply_all {
-                            if let Some(target) = file_ops::resolve_prepared_conflict(
-                                &src,
-                                &dst,
-                                &rename_target,
-                                res,
-                            ) {
+                            if let Some(target) =
+                                file_ops::resolve_prepared_conflict(&src, &dst, &rename_target, res)
+                            {
                                 pending.planned_pairs.push((src.path, target));
                             }
                         } else {
@@ -1314,7 +1324,10 @@ impl FilerApp {
                         self.clipboard = None;
                         None
                     }
-                    Err(()) => self.clipboard.as_ref().map(|cb| (cb.paths.clone(), cb.action)),
+                    Err(()) => self
+                        .clipboard
+                        .as_ref()
+                        .map(|cb| (cb.paths.clone(), cb.action)),
                 };
                 if let Some((paths, action)) = source {
                     let request_id = self.start_transfer_inner(paths, dest, action, true);

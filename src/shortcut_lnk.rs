@@ -38,11 +38,7 @@ pub fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
         // 長いパス（MAX_PATH 超）でも切れないよう十分な長さを確保する
         let mut target_buf = vec![0u16; 32_768];
         shell_link
-            .GetPath(
-                &mut target_buf,
-                std::ptr::null_mut(),
-                0,
-            )
+            .GetPath(&mut target_buf, std::ptr::null_mut(), 0)
             .ok()?;
 
         let len = target_buf

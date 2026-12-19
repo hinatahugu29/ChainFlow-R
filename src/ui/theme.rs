@@ -42,28 +42,42 @@ pub fn japanese_font_candidates() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let fonts_dir = windir.join("Fonts");
-    ["meiryo.ttc", "YuGothM.ttc", "YuGothR.ttc", "msgothic.ttc", "msjh.ttc"]
-        .iter()
-        .map(|name| fonts_dir.join(name))
-        .collect()
+    [
+        "meiryo.ttc",
+        "YuGothM.ttc",
+        "YuGothR.ttc",
+        "msgothic.ttc",
+        "msjh.ttc",
+    ]
+    .iter()
+    .map(|name| fonts_dir.join(name))
+    .collect()
 }
 
 pub fn paint_dir_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32) {
     let painter = ui.painter();
     let r = rect.shrink(2.0);
     painter.rect_filled(r, 1.0_f32, color.gamma_multiply(0.3));
-    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
-    let tab_rect = egui::Rect::from_min_max(
-        r.min,
-        egui::pos2(r.min.x + r.width() * 0.4, r.min.y - 2.0),
+    painter.rect_stroke(
+        r,
+        1.0_f32,
+        egui::Stroke::new(1.0_f32, color),
+        egui::StrokeKind::Middle,
     );
+    let tab_rect =
+        egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + r.width() * 0.4, r.min.y - 2.0));
     painter.rect_filled(tab_rect, 1.0_f32, color);
 }
 
 pub fn paint_file_icon(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color32) {
     let painter = ui.painter();
     let r = rect.shrink(3.0);
-    painter.rect_stroke(r, 1.0_f32, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
+    painter.rect_stroke(
+        r,
+        1.0_f32,
+        egui::Stroke::new(1.0_f32, color),
+        egui::StrokeKind::Middle,
+    );
     painter.line_segment(
         [
             egui::pos2(r.max.x - 4.0, r.min.y),
@@ -122,8 +136,14 @@ mod tests {
 
     #[test]
     fn hex_to_color_parses_valid_and_rejects_invalid() {
-        assert_eq!(hex_to_color("#FF8000"), Some(egui::Color32::from_rgb(255, 128, 0)));
-        assert_eq!(hex_to_color("00ff10"), Some(egui::Color32::from_rgb(0, 255, 16)));
+        assert_eq!(
+            hex_to_color("#FF8000"),
+            Some(egui::Color32::from_rgb(255, 128, 0))
+        );
+        assert_eq!(
+            hex_to_color("00ff10"),
+            Some(egui::Color32::from_rgb(0, 255, 16))
+        );
         assert!(hex_to_color("#FFF").is_none());
         assert!(hex_to_color("zzzzzz").is_none());
     }

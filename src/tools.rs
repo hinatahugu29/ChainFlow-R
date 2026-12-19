@@ -21,9 +21,7 @@ pub fn load_external_tools(path: &Path) -> Vec<ExternalTool> {
 
 pub fn expand_args(args: &[String], current_dir: &Path) -> Vec<String> {
     let dir_str = current_dir.to_string_lossy();
-    args.iter()
-        .map(|a| a.replace("{path}", &dir_str))
-        .collect()
+    args.iter().map(|a| a.replace("{path}", &dir_str)).collect()
 }
 
 /// 同ディレクトリの `search.exe` をカレントパス付きで起動する（参照は手放す）
@@ -50,7 +48,10 @@ pub fn launch_search_tool(current_dir: &Path) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("ChainFlow Search の起動に失敗しました: {}", e))
     } else {
-        Err("search バイナリが見つかりません（cargo build --bins でビルドしてください）。".to_string())
+        Err(
+            "search バイナリが見つかりません（cargo build --bins でビルドしてください）。"
+                .to_string(),
+        )
     }
 }
 
@@ -108,8 +109,15 @@ mod tests {
 
     #[test]
     fn expand_args_replaces_path_placeholder() {
-        let args = vec!["--dir".to_string(), "{path}".to_string(), "open:{path}".to_string()];
+        let args = vec![
+            "--dir".to_string(),
+            "{path}".to_string(),
+            "open:{path}".to_string(),
+        ];
         let expanded = expand_args(&args, Path::new("E:\\Work\\Proj"));
-        assert_eq!(expanded, vec!["--dir", "E:\\Work\\Proj", "open:E:\\Work\\Proj"]);
+        assert_eq!(
+            expanded,
+            vec!["--dir", "E:\\Work\\Proj", "open:E:\\Work\\Proj"]
+        );
     }
 }

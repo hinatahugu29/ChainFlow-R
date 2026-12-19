@@ -34,23 +34,39 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                 match app.palette_mode.clone() {
                     PaletteMode::Command => {
                         let mut all_commands: Vec<(String, String)> = vec![
-                            ("🔍 ChainFlow Search を開く".to_string(), "launch_search".to_string()),
-                            ("💻 ターミナルで開く".to_string(), "launch_terminal".to_string()),
-                            ("👁 プレビューペイン切替 (Alt+P)".to_string(), "toggle_preview".to_string()),
+                            (
+                                "🔍 ChainFlow Search を開く".to_string(),
+                                "launch_search".to_string(),
+                            ),
+                            (
+                                "💻 ターミナルで開く".to_string(),
+                                "launch_terminal".to_string(),
+                            ),
+                            (
+                                "👁 プレビューペイン切替 (Alt+P)".to_string(),
+                                "toggle_preview".to_string(),
+                            ),
                             ("📄 新規ファイル作成".to_string(), "create_file".to_string()),
-                            ("📁 新規フォルダ作成".to_string(), "create_folder".to_string()),
+                            (
+                                "📁 新規フォルダ作成".to_string(),
+                                "create_folder".to_string(),
+                            ),
                             ("✏ 名前変更 (F2)".to_string(), "rename".to_string()),
                             ("🗑 ゴミ箱へ移動 (Del)".to_string(), "delete".to_string()),
                             ("📋 コピー (Ctrl+C)".to_string(), "copy".to_string()),
                             ("✂ 切り取り (Ctrl+X)".to_string(), "cut".to_string()),
-                            ("⚙ 設定フォルダを開く".to_string(), "open_config_dir".to_string()),
-                            ("🔄 外部ツール定義 (tools.json) を再読み込み".to_string(), "reload_tools".to_string()),
+                            (
+                                "⚙ 設定フォルダを開く".to_string(),
+                                "open_config_dir".to_string(),
+                            ),
+                            (
+                                "🔄 外部ツール定義 (tools.json) を再読み込み".to_string(),
+                                "reload_tools".to_string(),
+                            ),
                         ];
                         for (idx, tool) in app.external_tools.iter().enumerate() {
-                            all_commands.push((
-                                format!("🛠 {}", tool.name),
-                                format!("ext_tool:{}", idx),
-                            ));
+                            all_commands
+                                .push((format!("🛠 {}", tool.name), format!("ext_tool:{}", idx)));
                         }
                         let query_lower = app.palette_input.to_lowercase();
                         let filtered: Vec<_> = all_commands
@@ -252,30 +268,32 @@ pub fn show_palette(app: &mut FilerApp, ctx: &egui::Context, actions: &mut Frame
                             app.palette_selected_idx = 0;
                         }
 
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for (i, entry) in filtered.iter().enumerate() {
-                                let is_selected = i == app.palette_selected_idx;
-                                let resp = ui.selectable_label(is_selected, &entry.name);
-                                if resp.clicked()
-                                    || (is_selected
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                {
-                                    if entry.is_dir {
-                                        let target_lane = app
-                                            .tabs
-                                            .get(active_tab_idx)
-                                            .map(|t| t.last_active_lane_idx)
-                                            .unwrap_or(0);
-                                        app.next_path_change =
-                                            Some((target_lane, entry.path.clone()));
-                                    } else {
-                                        actions.deferred_file_op =
-                                            Some(FileOpAction::Open(entry.path.clone()));
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (i, entry) in filtered.iter().enumerate() {
+                                    let is_selected = i == app.palette_selected_idx;
+                                    let resp = ui.selectable_label(is_selected, &entry.name);
+                                    if resp.clicked()
+                                        || (is_selected
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                    {
+                                        if entry.is_dir {
+                                            let target_lane = app
+                                                .tabs
+                                                .get(active_tab_idx)
+                                                .map(|t| t.last_active_lane_idx)
+                                                .unwrap_or(0);
+                                            app.next_path_change =
+                                                Some((target_lane, entry.path.clone()));
+                                        } else {
+                                            actions.deferred_file_op =
+                                                Some(FileOpAction::Open(entry.path.clone()));
+                                        }
+                                        close_palette = true;
                                     }
-                                    close_palette = true;
                                 }
-                            }
-                        });
+                            });
 
                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             close_palette = true;
