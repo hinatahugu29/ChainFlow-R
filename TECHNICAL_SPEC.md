@@ -17,7 +17,7 @@
    - ネットワークドライブ（`DRIVE_REMOTE` / UNC）にはゴミ箱が存在しないため、`Delete` であっても必ず自前の確認ダイアログを表示。
    - 上書き移動／コピー時のデータ消失防止、ジャンクションループ防止、読み取り専用属性の解除リトライ、`$Recycle.Bin` の `$I`/`$R` 解析によるゴミ箱からの Undo 復元を実装。
 4. **外部アプリを起動しない Pure Rust 完結**
-   - Excel（`calamine`）・CSV/TSV・ZIP（`zip` v4 + `encoding_rs`）・Word（`.docx` XML 抜粋）・画像・テキストを単一バイナリ内で非同期プレビュー。
+   - Excel（`calamine`）・CSV/TSV・ZIP（`zip` v9 + `encoding_rs`）・Word（`.docx` XML 抜粋）・画像・テキストを単一バイナリ内で非同期プレビュー。
    - ZIP 圧縮・スマート展開も外部 EXE 不要でネイティブ処理（CP932 日本語ファイル名・タイムスタンプ保持・Zip Slip 対策・Windows 予約名サニタイズ・中断時部分展開クリーンアップ）。
 5. **軽量ランタイム ＆ 単一バイナリ配布**
    - 非同期ランタイム依存（`tokio`）を廃し、標準スレッドベースの軽量実行器（`src/runtime.rs`）を採用。
@@ -117,7 +117,7 @@ FilerApp
 4. **SMB ゴースト対策**: 移動・削除完了直後に `hidden_deleted_paths` で全タブ・全レーンから対象を即時非表示にし、SMB キャッシュ残像による一時的な再出現を抑制。
 
 ### 5.2 非同期プレビューエンジン (`src/preview.rs`, `src/ui/preview_panel.rs`)
-- **Excel** (`.xlsx`/`.xls`/`.xlsm`/`.xlsb`/`.ods`): `calamine` でシート名一覧と先頭シートのみ先行読込し、他シートはタブ切替時にオンデマンド遅延読込（最大 120 行 × 30 列）。
+- **Excel** (`.xlsx`/`.xls`/`.xlsm`/`.xlsb`/`.ods`): `calamine` でシート名一覧と先頭シートのみ先行読込し、他シートはタブ切替時にオンデマンド遅延読込（最大 120 行 × 30 列）。`.xlsx` / `.xlsm` は先頭の表示行のみをストリーミング読込し、それ以外の非ストリーミング形式は 40MB 超を省略してメモリ消費を抑制。
 - **CSV / TSV**: UTF-8（BOM 除去）/ Shift_JIS 自動判定＋引用符対応パーサで表形式表示。
 - **ZIP**: 解凍せずに先頭 300 エントリ＋合計展開サイズを表示（UTF-8 / CP932 対応）。
 - **Word (`.docx`)**: `word/document.xml` から段落テキストを抽出。
@@ -134,7 +134,7 @@ FilerApp
 ### 5.4 PDF 変換 ＆ ネイティブ ZIP
 - **PDF 変換 (`src/pdf_convert.rs`)**:
   - 対象: `.doc` / `.docx` / `.xls` / `.xlsx` / `.xlsm` / `.ppt` / `.pptx`（複数選択一括対応）。
-  - 第 1 優先: 非表示 PowerShell（`CREATE_NO_WINDOW`）経由の MS Office COM（アプリ種別ごとに 1 インスタンス起動・読み取り専用・Excel は原則 1 シート目出力・パスワード保護スキップ・キャンセル用センチネルファイルによる安全な `Quit()`）。
+  - 第 1 優先: 非表示 PowerShell（`CREATE_NO_WINDOW`）経由の MS Office COM（アプリ種別ごとに 1 インスタンス起動・読み取り専用・Excel は原則 1 シート目出力・パスワード保護スキップ・キャンセル用センチネルファイルによる安全な `Quit()`・180 秒無応答タイムアウト／中断時は変換用に起動した Office プロセスのみ強制終了）。
   - 第 2 優先: LibreOffice（`soffice.exe`、隔離プロファイル `-env:UserInstallation` 指定で既存 LibreOffice と衝突しない）。
   - 出力先: 元ファイルと同フォルダ（既存・同バッチ衝突時は `_1.pdf`, `_2.pdf` で自動回避）。
 - **ZIP 圧縮・スマート展開 (`src/archive.rs`)**:
@@ -146,7 +146,7 @@ FilerApp
   1. 実行ファイル（`filer.exe`）と同フォルダに既に設定ファイルがある場合は **ポータブルモード** としてそこを使用。
   2. それ以外は `%APPDATA%\ChainFlow-R\` へ保存（旧バージョンのカレントディレクトリ設定があれば初回自動移行）。
 - **安全性**: `.tmp` へ書き込んでから `rename` するアトミック保存。破損 JSON 読み込み時は `*.broken` へ退避して手掛かりを保持する。
-- **対象ファイル**: `session.json`（1 秒デバウンス自動保存）、`quick_access.json`、`file_theme.json`、`tools.json`。
+- **対象ファイル**: `session.json`（1 秒デバウンス自動保存）、`quick_access.json`、`file_theme.json`、`tools.json`、`chainflow.log`（パニック・操作エラー記録、1MB 超で `chainflow.log.old` へローテーション）。
 
 ---
 
@@ -156,6 +156,8 @@ FilerApp
 | :--- | :--- |
 | `src/bin/filer.rs` / `src/bin/search.rs` | 各バイナリのエントリポイント（GUI サブシステム・アイコン・ダークバー） |
 | `src/app.rs` | `FilerApp` 状態管理、非同期メッセージ処理、操作ディスパッチ |
+| `src/applog.rs` | `chainflow.log` への記録（パニックフック・操作エラー・1MB ローテーション） |
+| `src/types.rs` | 共通データ型・非同期メッセージ（`AppMessage`）定義 |
 | `src/runtime.rs` | バックグラウンド実行器。ローカル用プール／ネットワーク用プール（切断中 NAS がローカル閲覧を止めない）／ユーザー操作の長時間処理用の専用スレッドに分け、ジョブのパニックを捕捉する |
 | `src/lane.rs` | `Tab` / `Lane` / `Column` / `Section`、自然順ソート、NFKC 絞り込み |
 | `src/file_ops.rs` | `FindFirstFileExW` 列挙、`ShellExecuteW` 起動、ネットワーク判定、進捗付きコピー/移動、ジャンクション対策 |
@@ -172,7 +174,7 @@ FilerApp
 | `src/shortcut_lnk.rs` | `.lnk` ショートカットターゲット解決 |
 | `src/tools.rs` | Search / PowerShell / `tools.json` 外部ツール起動 |
 | `src/win_chrome.rs` | DWM ダークバー、アイコン読込、`HWND` 抽出、実カーソル座標取得 |
-| `src/ui/lane_view/{mod,header,entry_row}.rs` | タブバー、レーン・セクションヘッダ、仮想スクロール行、リネーム、右クリック、D&D |
+| `src/ui/lane_view/{mod,column,header,entry_row}.rs` | タブバー、レーン・カラム・セクションヘッダ、仮想スクロール行、リネーム、右クリック、D&D |
 | `src/ui/{sidebar,preview_panel,palette,dialogs,status_bar,minimap,theme}.rs` | サイドバー、プレビュー、パレット、各種確認／進捗ダイアログ、ステータスバー、ミニマップ、テーマ |
 | `src/search/{app,engine,types}.rs` | 並列スナップショット検索アプリ（高速走査・NFKC・AND/OR/NOT） |
 
@@ -180,7 +182,7 @@ FilerApp
 
 ## 7. 品質保証・ビルド仕様
 
-- **テスト**: 72 テスト（通常実行 69 件パス＋環境依存統合テスト 3 件 `#[ignore]`）
+- **テスト**: 100 テスト（通常実行 96 件パス＋環境依存統合テスト 4 件 `#[ignore]`）
   - ファイル操作（上書きマージ・ジャンクションループ・読み取り専用削除・大文字小文字リネーム・中断）
   - ゴミ箱 `$I` v1/v2 解析・8.3 短縮名・ゴミ箱往復復元
   - ZIP タイムスタンプ保持・スマート展開・Zip Slip／予約名対策・暗号化 ZIP・部分展開クリーンアップ
