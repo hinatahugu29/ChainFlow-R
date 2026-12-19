@@ -881,11 +881,12 @@ mod tests {
         let mut child = spawn_hanging_script(fake_office.id());
         let stdout = child.stdout.take();
         let mut sup = OfficeSupervisor::new(child, stdout, Arc::new(AtomicBool::new(false)));
-        sup.idle_timeout = std::time::Duration::from_secs(2);
 
+        // PowerShell の起動は遅いことがあるので、最初の出力を受け取ってから短い待ち時間にする
+        assert_eq!(sup.next().as_deref(), Some("OK:0"), "PID lines are consumed internally");
+        sup.idle_timeout = std::time::Duration::from_secs(2);
         let started = std::time::Instant::now();
-        let lines: Vec<String> = (&mut sup).collect();
-        assert_eq!(lines, vec!["OK:0".to_string()], "PID lines are consumed internally");
+        assert_eq!(sup.next(), None);
         assert!(sup.timed_out);
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         sup.finish();
