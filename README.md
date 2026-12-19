@@ -25,7 +25,7 @@
 
 ### 3. 外部アプリ不要の非同期プレビュー ＆ Quick Look
 UI スレッドを止めない非同期読み込みで、以下の形式をプレビューペイン（`Alt+P`）および Quick Look（`Space`）に表示できます。
-- **Excel** (`.xlsx` / `.xls` / `.xlsm` / `.xlsb` / `.ods`): `calamine` によるシート切替タブ付き表プレビュー
+- **Excel** (`.xlsx` / `.xls` / `.xlsm` / `.xlsb` / `.ods`): `calamine` によるシート切替タブ付き表プレビュー（xlsx / xlsm は先頭の表示行だけを読み込み、それ以外の形式は 40MB 超を省略）
 - **CSV / TSV**: UTF-8 / Shift_JIS 自動判定＋表形式プレビュー
 - **ZIP**: 解凍せずに中身一覧・ファイルサイズ・合計サイズを表示（CP932 日本語ファイル名対応）
 - **Word** (`.docx`): `word/document.xml` から段落テキストを直接抜粋
@@ -39,7 +39,7 @@ UI スレッドを止めない非同期読み込みで、以下の形式をプ�
 
 ### 5. 右クリック業務ユーティリティ
 - **パスをコピー（サブメニュー）**: フルパス（`Ctrl+Shift+C`）、引用符付き `"..."`、ファイル名/フォルダ名、親フォルダパス、POSIX `/` 形式（複数選択時は改行区切りで一括コピー）。
-- **Office ファイル一括 PDF 変換**: `.doc` / `.docx` / `.xls` / `.xlsx` / `.xlsm` / `.ppt` / `.pptx` を選択して同じフォルダへ PDF 出力（MS Office COM 優先・Excel は原則 1 シート目出力 → 未導入時は LibreOffice `soffice` へ自動フォールバック、同名時は `_1.pdf` 自動回避）。
+- **Office ファイル一括 PDF 変換**: `.doc` / `.docx` / `.xls` / `.xlsx` / `.xlsm` / `.ppt` / `.pptx` を選択して同じフォルダへ PDF 出力（MS Office COM 優先・Excel は原則 1 シート目出力 → 未導入時は LibreOffice `soffice` へ自動フォールバック、同名時は `_1.pdf` 自動回避）。Office が 180 秒応答しない場合や中断時は、変換用に起動した Office を強制終了します（元から開いていた Office は終了しません）。
 - **ネイティブ ZIP 圧縮 ＆ スマート展開**: 外部 EXE 不要の Rust ネイティブ処理。展開時は二重フォルダ化を防ぎつつ（単一ルートフォルダならそのまま展開、散在ファイルなら `<ZIP名>` フォルダ作成）、CP932 日本語ファイル名と Zip Slip 対策に対応。
 
 ### 6. 安全なファイル操作と付属ツール
@@ -129,6 +129,7 @@ cargo build --release
 | `quick_access.json` | サイドバーの FAVORITES 一覧（Git 管理外） |
 | `file_theme.json` | 拡張子ごとのアイコンカラー設定 |
 | `tools.json` | `Ctrl+P` パレットから起動する外部ツール定義（`{path}` プレースホルダ対応） |
+| `chainflow.log` | パニック（クラッシュ）と操作エラーの記録。1MB を超えると `chainflow.log.old` に切り替え |
 
 `tools.json` の記述例:
 ```json
@@ -147,6 +148,7 @@ src/
 │   ├── filer.rs          # Filer エントリポイント（GUI サブシステム・アイコン・ダークバー）
 │   └── search.rs         # Search エントリポイント
 ├── app.rs                # アプリ状態管理・非同期メッセージ処理・アクション実行
+├── applog.rs             # chainflow.log への記録（パニックフック・操作エラー）
 ├── archive.rs            # Rust ネイティブ ZIP 圧縮・スマート展開（CP932・Zip Slip 対策）
 ├── dir_cache.rs          # LRU ディレクトリキャッシュ（Stale-While-Revalidate）
 ├── dir_watcher.rs        # notify による非再帰リアルタイム監視（デバウンス付き）
