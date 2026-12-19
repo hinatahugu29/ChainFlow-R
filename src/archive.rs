@@ -66,12 +66,13 @@ fn set_path_modified(path: &Path, time: std::time::SystemTime, is_dir: bool) {
     }
 }
 
+/// 拡張子で先に絞り込み、該当する時だけフォルダか確認する
+/// （右クリックメニュー表示中は毎フレーム呼ばれるため、無関係な項目で stat しない）
 pub fn is_zip_file(path: &Path) -> bool {
-    !path.is_dir()
-        && path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        && !path.is_dir()
 }
 
 pub fn filter_zip_files(paths: &[PathBuf]) -> Vec<PathBuf> {

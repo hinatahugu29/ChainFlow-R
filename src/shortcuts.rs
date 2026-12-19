@@ -145,6 +145,24 @@ fn collect_selected_paths(app: &FilerApp, l_idx: usize, c_idx: usize) -> Vec<Pat
         .unwrap_or_default()
 }
 
+/// カラム内の一覧から該当パスの項目を探す（I/O なし）
+fn find_entry<'a>(
+    app: &'a FilerApp,
+    l_idx: usize,
+    c_idx: usize,
+    path: &std::path::Path,
+) -> Option<&'a crate::types::DirEntry> {
+    app.tabs
+        .get(app.active_tab_idx)?
+        .lanes
+        .get(l_idx)?
+        .columns
+        .get(c_idx)?
+        .sections
+        .iter()
+        .find_map(|s| s.entries.iter().find(|e| e.path == path))
+}
+
 fn first_section_path(app: &FilerApp, l_idx: usize, c_idx: usize) -> Option<PathBuf> {
     app.tabs
         .get(app.active_tab_idx)
@@ -458,10 +476,14 @@ pub fn handle_global_shortcuts(
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             let paths = collect_selected_paths(app, l_idx, c_idx);
             if let Some(path) = paths.into_iter().next() {
-                if path.is_file() {
-                    actions.deferred_file_op = Some(FileOpAction::Open(path));
-                } else if path.is_dir() {
-                    navigate_right(app);
+                // 一覧取得時の情報で判定し、UI スレッドで stat しない（切断中の SMB で固まらない）
+                let is_dir_like = find_entry(app, l_idx, c_idx, &path)
+                    .map(|e| e.is_dir_like())
+                    .or_else(|| app.path_is_dir_cache.get(&path).copied());
+                match is_dir_like {
+                    Some(true) => navigate_right(app),
+                    Some(false) => actions.deferred_file_op = Some(FileOpAction::Open(path)),
+                    None => {}
                 }
             }
         }

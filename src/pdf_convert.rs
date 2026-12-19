@@ -37,8 +37,10 @@ pub fn detect_office_kind(path: &Path) -> Option<OfficeKind> {
     }
 }
 
+/// 拡張子で先に絞り込み、該当する時だけフォルダか確認する
+/// （右クリックメニュー表示中は毎フレーム呼ばれるため、無関係な項目で stat しない）
 pub fn is_convertible_office_file(path: &Path) -> bool {
-    !path.is_dir() && detect_office_kind(path).is_some()
+    detect_office_kind(path).is_some() && !path.is_dir()
 }
 
 /// 選択パス群から PDF 変換対象の Office ファイルのみを抽出する

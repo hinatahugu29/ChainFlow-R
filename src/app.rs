@@ -716,16 +716,19 @@ impl FilerApp {
                             Some(e) if e.is_dir => Some(path.clone()),
                             Some(e) if e.resolved_dir_target.is_some() => e.resolved_dir_target.clone(),
                             Some(_) if is_lnk_path(&path) => {
-                                if file_ops::is_network_path(&path) {
-                                    // 後追い解決がまだ終わっていない：裏で解決し、終わったら開き直す
-                                    pending_lnks.push(path.clone());
-                                    None
-                                } else {
-                                    crate::shortcut_lnk::resolve_lnk_dir_target(&path)
-                                }
+                                // 後追い解決で見つからなかった（リンク先が切断中の NAS 等）ショートカット。
+                                // ここで同期解決すると UI が固まるため、裏で解決し、フォルダなら開き直す
+                                pending_lnks.push(path.clone());
+                                None
                             }
                             Some(_) => None,
-                            None => path.is_dir().then(|| path.clone()),
+                            // 一覧に無いパス（パレット経由など）：判定済みならそれを使い、
+                            // ネットワーク上なら UI スレッドで stat しない
+                            None => match self.path_is_dir_cache.get(&path) {
+                                Some(&is_dir) => is_dir.then(|| path.clone()),
+                                None if file_ops::is_network_path(&path) => None,
+                                None => path.is_dir().then(|| path.clone()),
+                            },
                         };
                         if let Some(dir) = target_dir {
                             new_dirs.push(dir);
