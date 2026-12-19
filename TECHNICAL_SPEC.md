@@ -104,7 +104,7 @@ FilerApp
 | 外部 D&D・クリップボード | `IDataObject` (`CF_HDROP`, `Preferred DropEffect`) / `DoDragDrop` / `OleSetClipboard` | `src/drag_handler.rs` | エクスプローラー等との完全なコピペ・外部ドロップ相互運用 |
 | 外部ドラッグ中実座標 | `GetCursorPos` + `ScreenToClient` | `src/win_chrome.rs` | 外部 OLE ドラッグ中の正確なドロップ先ペイン／フォルダ判定 |
 | ダークタイトルバー | `DwmSetWindowAttribute` (`DWMWA_USE_IMMERSIVE_DARK_MODE`) | `src/win_chrome.rs` | Windows 10/11 のウィンドウ枠をダークテーマへ同期 |
-| リアルタイム監視 | `notify`（内部で `ReadDirectoryChangesW`） | `src/dir_watcher.rs` | 開いているフォルダの変更を非再帰・デバウンス付きで自動反映 |
+| リアルタイム監視 | `notify`（内部で `ReadDirectoryChangesW`） | `src/dir_watcher.rs` | 開いているフォルダの変更を非再帰・デバウンス付きで自動反映。子フォルダの監視ハンドルは親フォルダのリネーム・移動を妨げるため、非アクティブ時は解放してポーリングへ切替、アプリ内のリネーム・移動・削除中は `pause_watching()` で一時停止 |
 
 ---
 
@@ -129,6 +129,7 @@ FilerApp
 - **シームレス外部移行**: ドラッグ中にウィンドウ外へ出た／`Alt` を押した（`Alt+Tab` 含む）／フォーカスを失った瞬間に自動で Windows OLE `DoDragDrop` へ切替。
 - **OS クリップボード正本化**: 貼り付け（`Ctrl+V`）時は OS クリップボードの `CF_HDROP`＋`Preferred DropEffect` を優先参照し、エクスプローラーでコピー／切り取りしたファイルもそのまま貼り付け可能。
 - **タブまたぎ操作**: タブ切替時に前タブの `active_lane_idx` / `active_col_idx` をクリアし、`Ctrl+V` はホバー中ペインを最優先に解決。
+- **破壊的操作の対象ペイン**: `Delete` / `Shift+Delete` / `F2` / `Ctrl+C` / `Ctrl+X` は、最後にクリック・キー操作したペイン（active）の選択を最優先する。Miller Columns では左ペインに親フォルダの選択が残るため、ホバー優先だと親フォルダを誤って削除しうる。
 
 ### 5.4 PDF 変換 ＆ ネイティブ ZIP
 - **PDF 変換 (`src/pdf_convert.rs`)**:
@@ -155,7 +156,7 @@ FilerApp
 | :--- | :--- |
 | `src/bin/filer.rs` / `src/bin/search.rs` | 各バイナリのエントリポイント（GUI サブシステム・アイコン・ダークバー） |
 | `src/app.rs` | `FilerApp` 状態管理、非同期メッセージ処理、操作ディスパッチ |
-| `src/runtime.rs` | 標準スレッドベースの軽量バックグラウンドワーカー実行器 |
+| `src/runtime.rs` | バックグラウンド実行器。ローカル用プール／ネットワーク用プール（切断中 NAS がローカル閲覧を止めない）／ユーザー操作の長時間処理用の専用スレッドに分け、ジョブのパニックを捕捉する |
 | `src/lane.rs` | `Tab` / `Lane` / `Column` / `Section`、自然順ソート、NFKC 絞り込み |
 | `src/file_ops.rs` | `FindFirstFileExW` 列挙、`ShellExecuteW` 起動、ネットワーク判定、進捗付きコピー/移動、ジャンクション対策 |
 | `src/recycle_bin.rs` | `$Recycle.Bin` の `$I`/`$R` 解析とゴミ箱からの復元 |
