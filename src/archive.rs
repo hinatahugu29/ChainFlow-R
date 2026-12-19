@@ -270,12 +270,17 @@ where
         on_progress(idx, total, display_name);
 
         let mut options = options;
-        if let Some(dt) = std::fs::metadata(src)
-            .and_then(|m| m.modified())
-            .ok()
+        let meta = std::fs::metadata(src).ok();
+        if let Some(dt) = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
             .and_then(system_time_to_zip)
         {
             options = options.last_modified_time(dt);
+        }
+        // 4 GiB 以上のファイルは ZIP64 が必要（指定しないと zip クレートが書き込み途中でエラーにする）
+        if meta.as_ref().is_some_and(|m| needs_zip64(m.len())) {
+            options = options.large_file(true);
         }
         if *is_dir {
             writer
@@ -298,6 +303,11 @@ where
         .finish()
         .map_err(|e| format!("ZIP の完了処理に失敗しました: {}", e))?;
     Ok(())
+}
+
+/// ZIP64 拡張が必要なサイズか（ZIP の 32bit サイズ欄に収まらない）
+fn needs_zip64(len: u64) -> bool {
+    len >= u32::MAX as u64
 }
 
 /// ZIP をスマート展開する：
@@ -446,6 +456,13 @@ where
                 std::fs::create_dir_all(p)
                     .map_err(|e| format!("フォルダ作成失敗 ({}): {}", p.display(), e))?;
             }
+            // 展開先は今回新しく作ったフォルダなので、既にある物は同じ ZIP 内の別項目。
+            // 禁止文字の置換や大文字小文字違いで同名になった項目を上書きせず、別名で残す
+            let out_path = if std::fs::symlink_metadata(&out_path).is_ok() {
+                crate::file_ops::generate_unique_path(&out_path)
+            } else {
+                out_path
+            };
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("ファイル作成失敗 ({}): {}", out_path.display(), e))?;
             io::copy(&mut entry, &mut out_file)
@@ -721,6 +738,60 @@ mod tests {
         assert!(err.contains("パスワード付き"), "{}", err);
         assert!(!root.join("secret").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_keeps_entries_that_collide_after_sanitizing() {
+        use std::io::Write;
+        let root = make_temp_dir("collide");
+        let zip_path = root.join("dup.zip");
+        let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, body) in [("a?.txt", "q"), ("a*.txt", "s"), ("Readme.txt", "1"), ("README.txt", "2")] {
+            zw.start_file(name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+
+        let out = extract_zip_smart(&zip_path, &AtomicBool::new(false), |_, _, _| {}).unwrap();
+        let mut contents: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["1", "2", "q", "s"], "no entry may be overwritten");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip64_threshold() {
+        assert!(!needs_zip64(0));
+        assert!(!needs_zip64(u32::MAX as u64 - 1));
+        assert!(needs_zip64(u32::MAX as u64));
+        assert!(needs_zip64(5 * 1024 * 1024 * 1024));
+    }
+
+    /// 実際に 4 GiB 超のファイルを圧縮・展開する（時間がかかるため既定では実行しない）。
+    /// `cargo test --release -- --ignored compress_file_larger_than_4gib` で実行する。
+    #[test]
+    #[ignore]
+    fn compress_file_larger_than_4gib() {
+        let root = make_temp_dir("zip64");
+        let big = root.join("big.bin");
+        let f = File::create(&big).unwrap();
+        f.set_len(u32::MAX as u64 + 1024).unwrap();
+        drop(f);
+        let zip_path = root.join("big.zip");
+        compress_paths_to_zip(std::slice::from_ref(&big), &zip_path, &AtomicBool::new(false), |_, _, _| {})
+            .expect("zip64 compress");
+        std::fs::remove_file(&big).unwrap();
+        extract_zip_smart(&zip_path, &AtomicBool::new(false), |_, _, _| {}).expect("zip64 extract");
+        assert_eq!(
+            std::fs::metadata(root.join("big").join("big.bin")).unwrap().len(),
+            u32::MAX as u64 + 1024
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
