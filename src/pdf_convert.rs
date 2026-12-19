@@ -272,6 +272,115 @@ fn convert_with_libreoffice(
     result
 }
 
+/// Office からの出力（1 ファイルごとの結果行）がこの時間途切れたら、応答なしとみなして強制終了する
+#[cfg(windows)]
+const OFFICE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// キャンセル後、スクリプトが自分で止まるのを待つ時間
+#[cfg(windows)]
+const OFFICE_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// PowerShell（Office COM）の出力を監視し、応答なし・キャンセル時に強制終了する。
+///
+/// 出力を別スレッドで読むので、Office が非表示のダイアログ等で止まっても読み取りで固まらない。
+/// 強制終了時は PowerShell に加えて、スクリプトが起動した Office プロセス（`PID:` 行で通知）も終了する。
+#[cfg(windows)]
+struct OfficeSupervisor {
+    child: std::process::Child,
+    rx: std::sync::mpsc::Receiver<String>,
+    cancel: Arc<AtomicBool>,
+    last_output: std::time::Instant,
+    cancel_since: Option<std::time::Instant>,
+    office_pids: Vec<u32>,
+    timed_out: bool,
+    idle_timeout: std::time::Duration,
+    cancel_grace: std::time::Duration,
+}
+
+#[cfg(windows)]
+impl OfficeSupervisor {
+    fn new(
+        child: std::process::Child,
+        stdout: Option<std::process::ChildStdout>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(stdout) = stdout {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            child,
+            rx,
+            cancel,
+            last_output: std::time::Instant::now(),
+            cancel_since: None,
+            office_pids: Vec::new(),
+            timed_out: false,
+            idle_timeout: OFFICE_IDLE_TIMEOUT,
+            cancel_grace: OFFICE_CANCEL_GRACE,
+        }
+    }
+
+    fn kill_all(&mut self) {
+        kill_process_tree(&mut self.child);
+        for pid in std::mem::take(&mut self.office_pids) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+
+    fn finish(mut self) {
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+impl Iterator for OfficeSupervisor {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        loop {
+            match self.rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(line) => {
+                    self.last_output = std::time::Instant::now();
+                    if let Some(pid) = line.trim().strip_prefix("PID:") {
+                        if let Ok(pid) = pid.parse() {
+                            self.office_pids.push(pid);
+                        }
+                        continue;
+                    }
+                    return Some(line);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        let since = *self.cancel_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= self.cancel_grace {
+                            self.kill_all();
+                            return None;
+                        }
+                    }
+                    if self.last_output.elapsed() >= self.idle_timeout {
+                        self.timed_out = true;
+                        self.kill_all();
+                        return None;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
 /// PowerShell + MS Office COM によるバッチ変換スクリプト（純 ASCII・JSON は UTF-8 で読み込み）
 #[cfg(windows)]
 const MS_OFFICE_PS_SCRIPT: &str = r#"
@@ -284,6 +393,20 @@ $noPw = '__chainflow_no_password__'
 $raw = [System.IO.File]::ReadAllText($jobsPath, [System.Text.Encoding]::UTF8)
 # Windows PowerShell 5.1 emits a JSON array as ONE pipeline object; unroll it explicitly
 $jobs = @($raw | ConvertFrom-Json | ForEach-Object { $_ })
+
+# Report PIDs of Office processes started by this script, so the caller can kill only those
+# if Office hangs (an Office instance the user already had open is never reported)
+function Get-OfficePids($name) {
+    @(Get-Process -Name $name -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+}
+function Report-NewPids($name, $before) {
+    foreach ($p in (Get-OfficePids $name)) {
+        if ($before -notcontains $p) {
+            [Console]::Out.WriteLine("PID:$p")
+            [Console]::Out.Flush()
+        }
+    }
+}
 
 $word = $null
 $excel = $null
@@ -312,7 +435,9 @@ try {
                 }
                 if ($null -eq $word) {
                     try {
+                        $before = Get-OfficePids 'WINWORD'
                         $word = New-Object -ComObject Word.Application
+                        Report-NewPids 'WINWORD' $before
                         $word.Visible = $false
                         $word.DisplayAlerts = 0
                     } catch {
@@ -338,7 +463,9 @@ try {
                 }
                 if ($null -eq $excel) {
                     try {
+                        $before = Get-OfficePids 'EXCEL'
                         $excel = New-Object -ComObject Excel.Application
+                        Report-NewPids 'EXCEL' $before
                         $excel.Visible = $false
                         $excel.DisplayAlerts = $false
                     } catch {
@@ -370,7 +497,9 @@ try {
                 }
                 if ($null -eq $ppt) {
                     try {
+                        $before = Get-OfficePids 'POWERPNT'
                         $ppt = New-Object -ComObject PowerPoint.Application
+                        Report-NewPids 'POWERPNT' $before
                     } catch {
                         $pptFailed = $true
                         [Console]::Out.WriteLine("NO_COM:$idx")
@@ -523,9 +652,10 @@ pub fn spawn_convert_to_pdf(
                     let mut handled: HashSet<usize> = HashSet::new();
 
                     if let Ok(mut child) = cmd.spawn() {
-                        if let Some(stdout) = child.stdout.take() {
-                            let reader = BufReader::new(stdout);
-                            for line in reader.lines().map_while(Result::ok) {
+                        let stdout = child.stdout.take();
+                        let mut sup = OfficeSupervisor::new(child, stdout, cancel_flag.clone());
+                        {
+                            for line in &mut sup {
                                 let trimmed = line.trim();
                                 if trimmed == "CANCELLED" {
                                     break;
@@ -573,7 +703,13 @@ pub fn spawn_convert_to_pdf(
                                 }
                             }
                         }
-                        let _ = child.wait();
+                        if sup.timed_out {
+                            errors.push(format!(
+                                "Office が {} 秒間応答しなかったため中止しました（未変換分は LibreOffice で再試行します）",
+                                OFFICE_IDLE_TIMEOUT.as_secs()
+                            ));
+                        }
+                        sup.finish();
                     } else {
                         // PowerShell 起動自体に失敗した場合は全件 LibreOffice へフォールバック
                         fallback_indices.extend(0..total);
@@ -710,6 +846,82 @@ mod tests {
         );
         assert_eq!(cancelled, Err(crate::file_ops::CANCELLED_MSG.to_string()));
         assert!(!dir.join("cancelled.pdf").exists());
+    }
+
+    #[cfg(windows)]
+    fn spawn_hanging_script(extra_pid: u32) -> std::process::Child {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "[Console]::Out.WriteLine('PID:{}'); [Console]::Out.WriteLine('OK:0'); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+                    extra_pid
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap()
+    }
+
+    /// 応答が途切れたら PowerShell と、通知された Office 相当のプロセスを強制終了する
+    #[cfg(windows)]
+    #[test]
+    fn office_supervisor_kills_hung_script_and_reported_processes() {
+        let mut fake_office = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let mut child = spawn_hanging_script(fake_office.id());
+        let stdout = child.stdout.take();
+        let mut sup = OfficeSupervisor::new(child, stdout, Arc::new(AtomicBool::new(false)));
+        sup.idle_timeout = std::time::Duration::from_secs(2);
+
+        let started = std::time::Instant::now();
+        let lines: Vec<String> = (&mut sup).collect();
+        assert_eq!(lines, vec!["OK:0".to_string()], "PID lines are consumed internally");
+        assert!(sup.timed_out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        sup.finish();
+
+        // 通知されたプロセスも終了している
+        let exited = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fake_office.try_wait().ok().flatten().is_some()
+        });
+        assert!(exited, "reported Office process should be killed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn office_supervisor_stops_after_cancel_grace() {
+        let mut fake_office = Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let mut child = spawn_hanging_script(fake_office.id());
+        let stdout = child.stdout.take();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sup = OfficeSupervisor::new(child, stdout, cancel.clone());
+        sup.cancel_grace = std::time::Duration::from_millis(500);
+
+        assert_eq!(sup.next().as_deref(), Some("OK:0"));
+        cancel.store(true, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        assert_eq!(sup.next(), None);
+        assert!(!sup.timed_out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        sup.finish();
+        let _ = fake_office.kill();
+        let _ = fake_office.wait();
     }
 
     #[test]
