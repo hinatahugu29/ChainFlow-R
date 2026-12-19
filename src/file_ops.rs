@@ -299,6 +299,7 @@ pub(crate) fn finish_on_panic(
 pub fn spawn_prepare_transfer(
     rt: &Runtime,
     tx: Sender<AppMessage>,
+    request_id: u64,
     paths: Vec<PathBuf>,
     dest_dir: PathBuf,
     action: ClipboardAction,
@@ -308,6 +309,7 @@ pub fn spawn_prepare_transfer(
     rt.spawn_long("prepare", move || {
         let items = prepare_transfer_items(paths, &dest_dir, action, duplicate_in_place);
         let _ = tx.send(AppMessage::TransferPrepared {
+            request_id,
             items,
             dest_dir,
             action,

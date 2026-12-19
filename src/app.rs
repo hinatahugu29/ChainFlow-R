@@ -67,6 +67,9 @@ pub struct FilerApp {
 
     // ファイル操作
     pub clipboard: Option<Clipboard>,
+    /// 切り取り→貼り付けの移動が成功したら OS のクリップボードを空にするための追跡
+    /// （失敗・キャンセル時は切り取り状態を残し、貼り付けし直せるようにする）
+    pending_cut_clear: Option<PendingCutClear>,
     /// 内部クリップボードを記録した時点の OS クリップボード番号（変わったら他アプリでコピーされた）
     clipboard_seq: u32,
     /// 裏で解決中のネットワーク上のショートカット（解決後にフォルダとして開き直す）
@@ -171,6 +174,7 @@ impl FilerApp {
             fav_drop_target_idx: None,
             sidebar_drop_hover: false,
             clipboard: None,
+            pending_cut_clear: None,
             clipboard_seq: 0,
             pending_lnk_open: None,
             ctrl_v_was_down: false,
@@ -994,12 +998,16 @@ impl FilerApp {
                     self.path_is_dir_cache.insert(path, is_dir);
                 }
                 AppMessage::TransferPrepared {
+                    request_id,
                     items,
                     dest_dir,
                     action,
                 } => {
-                    if !items.is_empty() {
+                    if items.is_empty() {
+                        self.forget_cut_clear_for_request(request_id);
+                    } else {
                         self.pending_transfer = Some(PendingTransfer {
+                            request_id,
                             remaining: VecDeque::from(items),
                             dest_dir,
                             action,
@@ -1032,6 +1040,7 @@ impl FilerApp {
                 } => {
                     if let Some(finished_id) = op_id {
                         self.active_file_ops.retain(|o| o.id != finished_id);
+                        self.finish_cut_clear(finished_id, errors.is_empty());
                     }
                     // 作り直し・Undo復元されたパスの伏せ札を解除
                     for p in &restored_paths {
@@ -1095,6 +1104,34 @@ impl FilerApp {
         self.start_transfer_inner(paths, dest_dir, action, false);
     }
 
+    /// 切り取り貼り付けの準備が空振り（移動対象なし）・キャンセルされた時は、切り取り状態を残す
+    fn forget_cut_clear_for_request(&mut self, request_id: u64) {
+        if self
+            .pending_cut_clear
+            .as_ref()
+            .is_some_and(|c| c.request_id == request_id)
+        {
+            self.pending_cut_clear = None;
+        }
+    }
+
+    /// 切り取り貼り付けの移動が終わった：エラーなく完了した時だけ OS のクリップボードを空にする。
+    /// 途中で他アプリが別の物をコピーしていたら、そちらは消さない。
+    fn finish_cut_clear(&mut self, op_id: u64, succeeded: bool) {
+        let Some(cut) = self.pending_cut_clear.as_ref() else {
+            return;
+        };
+        if cut.op_id != Some(op_id) {
+            return;
+        }
+        let seq = cut.clipboard_seq;
+        self.pending_cut_clear = None;
+        if succeeded && drag_handler::clipboard_sequence() == seq {
+            self.clipboard = None;
+            drag_handler::clear_clipboard();
+        }
+    }
+
     /// `duplicate_in_place`: 同じフォルダへのコピー時に別名で複製するか（貼り付け時のみ true。
     /// ドラッグで誤って同じフォルダへ落とした時に複製が増えないようにする）
     fn start_transfer_inner(
@@ -1103,19 +1140,23 @@ impl FilerApp {
         dest_dir: PathBuf,
         action: ClipboardAction,
         duplicate_in_place: bool,
-    ) {
+    ) -> u64 {
         if paths.is_empty() {
-            return;
+            return 0;
         }
+        let request_id = self.next_op_id;
+        self.next_op_id += 1;
         // 大量ファイル・SMB 上でも UI スレッドを止めないよう、事前衝突チェックをバックグラウンドで実行する
         file_ops::spawn_prepare_transfer(
             &self.rt,
             self.tx.clone(),
+            request_id,
             paths,
             dest_dir,
             action,
             duplicate_in_place,
         );
+        request_id
     }
 
     pub fn resolve_active_conflict(&mut self, resolution: ConflictResolution, apply_all: bool) {
@@ -1123,7 +1164,9 @@ impl FilerApp {
             return;
         };
         if resolution == ConflictResolution::CancelAll {
+            let request_id = pending.request_id;
             self.pending_transfer = None;
+            self.forget_cut_clear_for_request(request_id);
             return;
         }
         if apply_all {
@@ -1143,7 +1186,7 @@ impl FilerApp {
     }
 
     fn advance_pending_transfer(&mut self) {
-        let mut finished: Option<(Vec<(PathBuf, PathBuf)>, ClipboardAction)> = None;
+        let mut finished: Option<(PlannedPairs, ClipboardAction, u64)> = None;
 
         if let Some(pending) = self.pending_transfer.as_mut() {
             while let Some(item) = pending.remaining.pop_front() {
@@ -1177,14 +1220,27 @@ impl FilerApp {
                     }
                 }
             }
-            finished = Some((std::mem::take(&mut pending.planned_pairs), pending.action));
+            finished = Some((
+                std::mem::take(&mut pending.planned_pairs),
+                pending.action,
+                pending.request_id,
+            ));
         }
 
-        if let Some((pairs, action)) = finished {
+        if let Some((pairs, action, request_id)) = finished {
             self.pending_transfer = None;
-            if !pairs.is_empty() {
+            if pairs.is_empty() {
+                self.forget_cut_clear_for_request(request_id);
+            } else {
                 let op_id = self.next_op_id;
                 self.next_op_id += 1;
+                if let Some(cut) = self
+                    .pending_cut_clear
+                    .as_mut()
+                    .filter(|c| c.request_id == request_id)
+                {
+                    cut.op_id = Some(op_id);
+                }
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 let label = match action {
                     ClipboardAction::Copy => "コピー中...",
@@ -1255,10 +1311,15 @@ impl FilerApp {
                     Err(()) => self.clipboard.as_ref().map(|cb| (cb.paths.clone(), cb.action)),
                 };
                 if let Some((paths, action)) = source {
-                    self.start_transfer_inner(paths, dest, action, true);
-                    if action == ClipboardAction::Move {
-                        self.clipboard = None;
-                        drag_handler::clear_clipboard();
+                    let request_id = self.start_transfer_inner(paths, dest, action, true);
+                    if action == ClipboardAction::Move && request_id != 0 {
+                        // クリップボードは移動が成功してから空にする（衝突ダイアログでのキャンセルや
+                        // 失敗時に切り取り状態が消えて、貼り付けし直せなくなるのを防ぐ）
+                        self.pending_cut_clear = Some(PendingCutClear {
+                            request_id,
+                            op_id: None,
+                            clipboard_seq: drag_handler::clipboard_sequence(),
+                        });
                     }
                 }
             }
@@ -1380,6 +1441,19 @@ impl FilerApp {
             }
         }
     }
+}
+
+/// 衝突解決済みの `(コピー／移動元, 出力先)` の組
+type PlannedPairs = Vec<(PathBuf, PathBuf)>;
+
+/// 切り取り貼り付けの追跡状態
+struct PendingCutClear {
+    /// 衝突チェック中の転送要求
+    request_id: u64,
+    /// 実行中の転送操作（衝突解決後に決まる）
+    op_id: Option<u64>,
+    /// 貼り付け時点のクリップボード番号（変わっていたら他アプリが別の物をコピーした）
+    clipboard_seq: u32,
 }
 
 fn is_lnk_path(path: &Path) -> bool {

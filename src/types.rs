@@ -259,6 +259,8 @@ pub enum PreparedTransferItem {
 
 #[derive(Clone, Debug)]
 pub struct PendingTransfer {
+    /// 転送要求の識別番号（`start_transfer` が返す値）
+    pub request_id: u64,
     pub remaining: std::collections::VecDeque<PreparedTransferItem>,
     pub dest_dir: PathBuf,
     pub action: ClipboardAction,
@@ -326,6 +328,7 @@ pub enum AppMessage {
         is_dir: bool,
     },
     TransferPrepared {
+        request_id: u64,
         items: Vec<PreparedTransferItem>,
         dest_dir: PathBuf,
         action: ClipboardAction,
