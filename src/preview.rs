@@ -139,7 +139,7 @@ impl PreviewCache {
         let gen = self.generation;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        rt.spawn_blocking(move || {
+        rt.spawn_for_path(&path.clone(), move || {
             let sheet = read_excel_sheet(&path, &sheet_name);
             let _ = tx.send(PreviewResult::Sheet {
                 generation: gen,
@@ -252,7 +252,7 @@ impl PreviewCache {
                 let tx = self.tx.clone();
                 let ctx_clone = ctx.clone();
                 let latest = self.latest_generation.clone();
-                rt.spawn_blocking(move || {
+                rt.spawn_for_path(&path_buf.clone(), move || {
                     // カーソルを素早く動かした時に、途中の項目まで重い読み込み（ネットワーク越し等）をしないよう
                     // 少し待ってからまだ最新の要求かを確認する
                     std::thread::sleep(Duration::from_millis(80));

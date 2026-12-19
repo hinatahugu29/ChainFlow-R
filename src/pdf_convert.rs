@@ -415,7 +415,8 @@ pub fn spawn_convert_to_pdf(
     cancel_flag: Arc<AtomicBool>,
     paths: Vec<PathBuf>,
 ) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("pdf", move || {
         let mut reserved = HashSet::new();
         let mut planned: Vec<(PathBuf, PathBuf, OfficeKind)> = Vec::new();
         let mut affected = HashSet::new();
@@ -647,7 +648,7 @@ pub fn spawn_convert_to_pdf(
             errors,
             undo_record: None,
         });
-    });
+    }, crate::file_ops::finish_on_panic(tx_panic, Some(op_id)));
 }
 
 #[cfg(test)]

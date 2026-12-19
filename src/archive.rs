@@ -472,7 +472,8 @@ pub fn spawn_compress_to_zip(
     cancel_flag: Arc<AtomicBool>,
     paths: Vec<PathBuf>,
 ) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("zip", move || {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
 
@@ -505,7 +506,7 @@ pub fn spawn_compress_to_zip(
             errors,
             undo_record: None,
         });
-    });
+    }, crate::file_ops::finish_on_panic(tx_panic, Some(op_id)));
 }
 
 pub fn spawn_extract_zips(
@@ -515,7 +516,8 @@ pub fn spawn_extract_zips(
     cancel_flag: Arc<AtomicBool>,
     zip_paths: Vec<PathBuf>,
 ) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("unzip", move || {
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let total_zips = zip_paths.len().max(1);
@@ -561,7 +563,7 @@ pub fn spawn_extract_zips(
             errors,
             undo_record: None,
         });
-    });
+    }, crate::file_ops::finish_on_panic(tx_panic, Some(op_id)));
 }
 
 #[cfg(test)]

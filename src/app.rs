@@ -317,7 +317,7 @@ impl FilerApp {
             let owned = path.to_path_buf();
             self.pending_path_kind_checks.insert(owned.clone());
             let tx = self.tx.clone();
-            self.rt.spawn_blocking(move || {
+            self.rt.spawn_for_path(&owned.clone(), move || {
                 let is_dir = owned.is_dir();
                 let _ = tx.send(AppMessage::PathKindResolved {
                     path: owned,
@@ -776,7 +776,7 @@ impl FilerApp {
         if let Some(lnk) = pending_lnks.into_iter().next() {
             self.pending_lnk_open = Some((tab_idx, lane_idx, col_idx, lnk.clone()));
             let tx = self.tx.clone();
-            self.rt.spawn_blocking(move || {
+            self.rt.spawn_for_path(&lnk.clone(), move || {
                 if let Some(target) = crate::shortcut_lnk::resolve_lnk_dir_target(&lnk) {
                     let dir_path = lnk.parent().map(Path::to_path_buf).unwrap_or_default();
                     let _ = tx.send(AppMessage::LnkTargetsResolved {

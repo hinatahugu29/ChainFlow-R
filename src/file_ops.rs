@@ -279,6 +279,23 @@ pub fn prepare_transfer_items(
     items
 }
 
+/// 長時間処理がパニックした時に、UI の進捗表示を閉じてエラーを伝える終了通知を送る
+pub(crate) fn finish_on_panic(
+    tx: Sender<AppMessage>,
+    op_id: Option<u64>,
+) -> impl FnOnce() + Send + 'static {
+    move || {
+        let _ = tx.send(AppMessage::FileOperationFinished {
+            op_id,
+            affected_dirs: Vec::new(),
+            removed_paths: Vec::new(),
+            restored_paths: Vec::new(),
+            errors: vec!["内部エラーにより処理が中断されました。表示を最新化します。".to_string()],
+            undo_record: None,
+        });
+    }
+}
+
 pub fn spawn_prepare_transfer(
     rt: &Runtime,
     tx: Sender<AppMessage>,
@@ -287,14 +304,15 @@ pub fn spawn_prepare_transfer(
     action: ClipboardAction,
     duplicate_in_place: bool,
 ) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("prepare", move || {
         let items = prepare_transfer_items(paths, &dest_dir, action, duplicate_in_place);
         let _ = tx.send(AppMessage::TransferPrepared {
             items,
             dest_dir,
             action,
         });
-    });
+    }, finish_on_panic(tx_panic, None));
 }
 
 /// 衝突解決方針に従って最終的な出力先パスを返す（スキップ時は `None`）
@@ -677,7 +695,7 @@ fn spawn_load_directory_inner(
     path: PathBuf,
     resolve_lnks: bool,
 ) {
-    rt.spawn_blocking(move || {
+    rt.spawn_for_path(&path.clone(), move || {
         let (entries, error) = match read_directory_entries(&path) {
             Ok(v) => (v, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -955,7 +973,8 @@ pub fn spawn_planned_transfer(
     action: ClipboardAction,
 ) {
     // ファイル I/O は長時間ブロックするため UI スレッドではなくワーカースレッドで実行する
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("transfer", move || {
         // 移動は「リネーム」なので、配下のフォルダを監視していると拒否される。実行中は監視を外す
         let _pause = (action == ClipboardAction::Move).then(crate::dir_watcher::pause_watching);
         let total = count_work_items(&pairs, action);
@@ -1090,11 +1109,12 @@ pub fn spawn_planned_transfer(
             errors,
             undo_record,
         });
-    });
+    }, finish_on_panic(tx_panic, Some(op_id)));
 }
 
 pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name: String) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("rename", move || {
         let _pause = crate::dir_watcher::pause_watching();
         let mut affected = Vec::new();
         if let Some(parent) = from.parent() {
@@ -1119,11 +1139,12 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
             errors,
             undo_record,
         });
-    });
+    }, finish_on_panic(tx_panic, None));
 }
 
 pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("trash", move || {
         let _pause = crate::dir_watcher::pause_watching();
         let affected: HashSet<PathBuf> = paths
             .iter()
@@ -1150,11 +1171,12 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
             errors,
             undo_record,
         });
-    });
+    }, finish_on_panic(tx_panic, None));
 }
 
 pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("delete", move || {
         let _pause = crate::dir_watcher::pause_watching();
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
@@ -1178,11 +1200,12 @@ pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<P
             errors,
             undo_record: None,
         });
-    });
+    }, finish_on_panic(tx_panic, None));
 }
 
 pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: PathBuf) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("create", move || {
         let mut affected = Vec::new();
         if let Some(parent) = target.parent() {
             affected.push(parent.to_path_buf());
@@ -1199,7 +1222,7 @@ pub fn spawn_create(rt: &Runtime, tx: Sender<AppMessage>, is_dir: bool, target: 
             errors,
             undo_record: None,
         });
-    });
+    }, finish_on_panic(tx_panic, None));
 }
 
 /// ファイルまたはフォルダを既定アプリで開く。

@@ -128,7 +128,8 @@ pub fn execute_undo_record(record: &UndoRecord) -> (Vec<PathBuf>, Vec<String>) {
 }
 
 pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
-    rt.spawn_blocking(move || {
+    let tx_panic = tx.clone();
+    rt.spawn_long("undo", move || {
         let _pause = crate::dir_watcher::pause_watching();
         let (removed_paths, restored_paths) = match &record {
             UndoRecord::Move { pairs } => (
@@ -156,7 +157,7 @@ pub fn spawn_undo(rt: &Runtime, tx: Sender<AppMessage>, record: UndoRecord) {
             errors,
             undo_record: None,
         });
-    });
+    }, crate::file_ops::finish_on_panic(tx_panic, None));
 }
 
 #[cfg(test)]
