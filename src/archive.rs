@@ -729,7 +729,7 @@ mod tests {
         let root = make_temp_dir("encrypted");
         let zip_path = root.join("secret.zip");
         let mut zw = ZipWriter::new(File::create(&zip_path).unwrap());
-        zw.start_file("a.txt", SimpleFileOptions::default().with_deprecated_encryption(b"pw"))
+        zw.start_file("a.txt", SimpleFileOptions::default().with_deprecated_encryption(b"pw").unwrap())
             .unwrap();
         zw.write_all(b"hidden").unwrap();
         zw.finish().unwrap();

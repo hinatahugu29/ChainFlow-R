@@ -821,7 +821,7 @@ const MAX_IMAGE_PREVIEW_DIM: u32 = 2048;
 /// 画像をバックグラウンドスレッドでデコードし、表示用に縮小した RGBA を返す。
 /// UI スレッドでのフル解像度デコード（巨大写真でのフリーズ・メモリ肥大）を避けるため。
 fn load_image_preview(path: &Path, ext: &str) -> Option<PreviewContent> {
-    let img = image::io::Reader::open(path)
+    let img = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
