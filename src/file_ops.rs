@@ -418,6 +418,24 @@ pub fn copy_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
 /// - フォルダ同士はエクスプローラーと同様に中身をマージする
 /// - 別ドライブ時はコピー後に元を削除する
 pub fn move_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    move_to_exact_path_with_progress(src, target, &cancel, &mut |_| {})
+}
+
+/// [`move_to_exact_path`] の進捗・キャンセル対応版。
+/// 同じドライブ内はリネーム 1 回（`FileDone` を 1 回通知）、別ドライブはファイル単位のコピー進捗を通知する。
+pub fn move_to_exact_path_with_progress<F>(
+    src: &Path,
+    target: &Path,
+    cancel_flag: &AtomicBool,
+    on_item: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
+    if cancel_flag.load(AtomicOrdering::Relaxed) {
+        return Err(CANCELLED_MSG.to_string());
+    }
     if same_path(src, target) {
         // 大文字小文字だけが違う場合は表記を合わせるリネームとして扱う
         if src.file_name() != target.file_name() {
@@ -437,15 +455,66 @@ pub fn move_to_exact_path(src: &Path, target: &Path) -> Result<(), String> {
     }
 
     trash_overwrite_victims(src, target)?;
-    move_merge(src, target)
+    move_merge(src, target, cancel_flag, on_item)
 }
 
-fn move_merge(src: &Path, target: &Path) -> Result<(), String> {
-    if !path_entry_exists(target) {
-        if std::fs::rename(src, target).is_ok() {
-            return Ok(());
+/// `ERROR_NOT_SAME_DEVICE`（別ドライブへのリネーム）
+const ERROR_NOT_SAME_DEVICE: i32 = 17;
+
+/// フォルダ配下にジャンクション／ディレクトリシンボリックリンクがあるか（実体フォルダだけを辿る）
+fn contains_dir_links(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            if entry.path().is_dir() {
+                return true;
+            }
+        } else if ft.is_dir() && contains_dir_links(&entry.path()) {
+            return true;
         }
-        copy_to_exact_path(src, target)?;
+    }
+    false
+}
+
+fn move_merge<F>(src: &Path, target: &Path, cancel_flag: &AtomicBool, on_item: &mut F) -> Result<(), String>
+where
+    F: FnMut(CopyEvent),
+{
+    if cancel_flag.load(AtomicOrdering::Relaxed) {
+        return Err(CANCELLED_MSG.to_string());
+    }
+    if !path_entry_exists(target) {
+        match std::fs::rename(src, target) {
+            Ok(()) => {
+                on_item(CopyEvent::FileDone(src));
+                return Ok(());
+            }
+            // 別ドライブ以外の失敗（使用中・アクセス拒否など）は、コピー＋削除で無理に進めずそのまま伝える
+            Err(e) if e.raw_os_error() != Some(ERROR_NOT_SAME_DEVICE) => {
+                return Err(format!("移動失敗 ({}): {}", src.display(), e));
+            }
+            Err(_) => {}
+        }
+        // 別ドライブ：コピーしてから元を削除する。コピーはジャンクションを辿らない（＝複製されない）ので、
+        // 含まれている場合は元を消すとリンクが失われる。何も変更せずに中止する。
+        if is_real_dir(src) && contains_dir_links(src) {
+            return Err(format!(
+                "ジャンクション／シンボリックリンクを含むフォルダは別ドライブへ移動できません（リンクが失われるため）。コピー後に手動で削除してください: {}",
+                src.display()
+            ));
+        }
+        if let Err(e) = copy_to_exact_path_with_progress(src, target, cancel_flag, on_item) {
+            // 途中まで作った出力先を片付ける（移動先には元々何も無かったので、ここにある物は今回作った物だけ）
+            if path_entry_exists(target) && path_entry_exists(src) {
+                let _ = delete_entry_permanently(target);
+            }
+            return Err(e);
+        }
         return delete_entry_permanently(src)
             .map_err(|e| format!("移動元の削除に失敗 ({}): {}", src.display(), e));
     }
@@ -454,7 +523,7 @@ fn move_merge(src: &Path, target: &Path) -> Result<(), String> {
             .map_err(|e| format!("フォルダ読み込み失敗 ({}): {}", src.display(), e))?;
         for entry in read_dir {
             let entry = entry.map_err(|e| format!("エントリ取得失敗: {}", e))?;
-            move_merge(&entry.path(), &target.join(entry.file_name()))?;
+            move_merge(&entry.path(), &target.join(entry.file_name()), cancel_flag, on_item)?;
         }
         // 中身を移し終えた移動元フォルダを片付ける
         return std::fs::remove_dir(src)
@@ -743,14 +812,37 @@ fn spawn_load_directory_inner(
 /// 進捗分母のためにコピー/移動対象の総ファイル数を数える
 pub fn count_work_items(pairs: &[(PathBuf, PathBuf)], action: ClipboardAction) -> usize {
     let mut total = 0usize;
-    for (src, _) in pairs {
-        if src.is_dir() && action == ClipboardAction::Copy {
+    for (src, target) in pairs {
+        // 別ドライブへの移動は中身をコピーするので、コピーと同じくファイル数で数える
+        let copies_contents = action == ClipboardAction::Copy || !same_volume(src, target);
+        if src.is_dir() && copies_contents {
             total += count_files_in_dir(src).max(1);
         } else {
             total += 1;
         }
     }
     total.max(1)
+}
+
+/// 2 つのパスが同じドライブ（または同じ UNC 共有）上にあるかを、パスの先頭部分だけで判定する
+fn same_volume(a: &Path, b: &Path) -> bool {
+    volume_key(a) == volume_key(b)
+}
+
+fn volume_key(p: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match p.components().next()? {
+        Component::Prefix(prefix) => Some(match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", (d as char).to_ascii_lowercase()),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            ),
+            other => format!("{:?}", other).to_lowercase(),
+        }),
+        _ => None,
+    }
 }
 
 fn count_files_in_dir(dir: &Path) -> usize {
@@ -1006,56 +1098,52 @@ pub fn spawn_planned_transfer(
             let target_existed = target.exists();
             // フォルダ同士のマージ移動は、取り消すと移動先に元からあった中身まで戻してしまうため Undo 対象外
             let is_merge = target_existed && is_real_dir(&src) && is_real_dir(&target);
-            let res = match action {
-                ClipboardAction::Copy => {
-                    let tx_prog = tx.clone();
-                    let mut last_bytes_sent = std::time::Instant::now();
-                    let mut on_item = |ev: CopyEvent| {
-                        let (p, item) = match ev {
-                            CopyEvent::FileDone(p) => {
-                                completed += 1;
-                                (p, None)
+            let res = {
+                let tx_prog = tx.clone();
+                let mut last_bytes_sent = std::time::Instant::now();
+                let mut on_item = |ev: CopyEvent| {
+                    let (p, item) = match ev {
+                        CopyEvent::FileDone(p) => {
+                            // フォルダのマージ移動では見込みより多く通知されることがあるので上限で抑える
+                            completed = (completed + 1).min(total);
+                            (p, None)
+                        }
+                        CopyEvent::Bytes { path, done, total } => {
+                            // 大きなファイルだけ、間引いてパーセント表示する
+                            if total < LARGE_FILE_PROGRESS_BYTES
+                                || last_bytes_sent.elapsed() < Duration::from_millis(150)
+                            {
+                                return;
                             }
-                            CopyEvent::Bytes { path, done, total } => {
-                                // 大きなファイルだけ、間引いてパーセント表示する
-                                if total < LARGE_FILE_PROGRESS_BYTES
-                                    || last_bytes_sent.elapsed() < Duration::from_millis(150)
-                                {
-                                    return;
-                                }
-                                last_bytes_sent = std::time::Instant::now();
-                                (path, Some(done.saturating_mul(100) / total.max(1)))
-                            }
-                        };
-                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        let current_item = match item {
-                            Some(pct) => format!("{} ({}%)", name, pct),
-                            None => name.to_string(),
-                        };
-                        let _ = tx_prog.send(AppMessage::FileOperationProgress {
-                            op_id,
-                            completed,
-                            total,
-                            current_item,
-                        });
+                            last_bytes_sent = std::time::Instant::now();
+                            (path, Some(done.saturating_mul(100) / total.max(1)))
+                        }
                     };
-                    copy_to_exact_path_with_progress(&src, &target, &cancel_flag, &mut on_item)
-                }
-                ClipboardAction::Move => {
-                    let r = move_to_exact_path(&src, &target);
-                    completed += 1;
-                    let name = src
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let _ = tx.send(AppMessage::FileOperationProgress {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    let current_item = match item {
+                        Some(pct) => format!("{} ({}%)", name, pct),
+                        None => name.to_string(),
+                    };
+                    let _ = tx_prog.send(AppMessage::FileOperationProgress {
                         op_id,
                         completed,
                         total,
-                        current_item: name,
+                        current_item,
                     });
-                    r
+                };
+                match action {
+                    ClipboardAction::Copy => copy_to_exact_path_with_progress(
+                        &src,
+                        &target,
+                        &cancel_flag,
+                        &mut on_item,
+                    ),
+                    ClipboardAction::Move => move_to_exact_path_with_progress(
+                        &src,
+                        &target,
+                        &cancel_flag,
+                        &mut on_item,
+                    ),
                 }
             };
             match res {
@@ -1581,6 +1669,119 @@ mod tests {
         assert!(!dst.join("loop").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn volume_key_distinguishes_drives_and_shares() {
+        assert!(same_volume(Path::new(r"C:\a\b"), Path::new(r"c:\x")));
+        assert!(same_volume(Path::new(r"\\?\C:\a"), Path::new(r"C:\x")));
+        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
+        assert!(same_volume(
+            Path::new(r"\\srv\share\a"),
+            Path::new(r"\\SRV\Share\b")
+        ));
+        assert!(!same_volume(
+            Path::new(r"\\srv\share\a"),
+            Path::new(r"\\srv\other\b")
+        ));
+    }
+
+    /// 一時フォルダと別ドライブにある作業用フォルダ（無ければ None でテストをスキップ）
+    fn other_volume_dir(label: &str) -> Option<(PathBuf, PathBuf)> {
+        let a = make_temp_dir(label);
+        let base = std::env::current_dir().ok()?.join("target");
+        let b = base.join(format!("chainflow_r_xvol_{}_{}", label, std::process::id()));
+        if same_volume(&std::fs::canonicalize(&a).ok()?, &std::fs::canonicalize(&base).ok()?) {
+            let _ = std::fs::remove_dir_all(&a);
+            return None;
+        }
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(&b).ok()?;
+        Some((a, b))
+    }
+
+    #[test]
+    fn cross_volume_move_reports_per_file_progress() {
+        let Some((a, b)) = other_volume_dir("xvol_move") else {
+            return;
+        };
+        let src = a.join("docs");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("1.txt"), "1").unwrap();
+        std::fs::write(src.join("sub").join("2.txt"), "2").unwrap();
+        let dst = b.join("docs");
+
+        assert_eq!(
+            count_work_items(&[(src.clone(), dst.clone())], ClipboardAction::Move),
+            2
+        );
+        let mut done = 0;
+        let cancel = AtomicBool::new(false);
+        move_to_exact_path_with_progress(&src, &dst, &cancel, &mut |ev| {
+            if let CopyEvent::FileDone(_) = ev {
+                done += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(done, 2);
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("2.txt")).unwrap(), "2");
+
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn cancelled_cross_volume_move_keeps_source_and_cleans_target() {
+        let Some((a, b)) = other_volume_dir("xvol_cancel") else {
+            return;
+        };
+        let src = a.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..5 {
+            std::fs::write(src.join(format!("{}.txt", i)), "x").unwrap();
+        }
+        let dst = b.join("docs");
+        let cancel = AtomicBool::new(false);
+        let res = move_to_exact_path_with_progress(&src, &dst, &cancel, &mut |ev| {
+            if let CopyEvent::FileDone(_) = ev {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        });
+        assert_eq!(res, Err(CANCELLED_MSG.to_string()));
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 5, "source must be intact");
+        assert!(!dst.exists(), "partial target should be removed");
+
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn cross_volume_move_refuses_folders_with_junctions() {
+        let Some((a, b)) = other_volume_dir("xvol_junction") else {
+            return;
+        };
+        let src = a.join("proj");
+        std::fs::create_dir_all(src.join("real")).unwrap();
+        std::fs::write(src.join("real").join("f.txt"), "f").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(src.join("link"))
+            .arg(src.join("real"))
+            .output();
+        if !status.is_ok_and(|s| s.status.success()) {
+            let _ = std::fs::remove_dir_all(&a);
+            let _ = std::fs::remove_dir_all(&b);
+            return;
+        }
+        let dst = b.join("proj");
+        let err = move_to_exact_path(&src, &dst).unwrap_err();
+        assert!(err.contains("ジャンクション"), "{}", err);
+        assert!(src.join("link").exists());
+        assert!(!dst.exists());
+
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
