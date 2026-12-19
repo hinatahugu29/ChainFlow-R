@@ -55,6 +55,9 @@ pub struct FilerApp {
     pending_path_kind_checks: HashSet<PathBuf>,
     pub window_hwnd: isize,
     was_window_focused: bool,
+    /// 非アクティブ中の定期再読み込みの直近実行時刻（アクティブ中は None）
+    last_unfocused_poll: Option<Instant>,
+    unfocused_poll_count: u32,
 
     // ドラッグ＆ドロップ関連
     pub dragging_paths: Option<Vec<PathBuf>>,
@@ -161,6 +164,8 @@ impl FilerApp {
             pending_path_kind_checks: HashSet::new(),
             window_hwnd: crate::win_chrome::extract_hwnd(cc),
             was_window_focused: true,
+            last_unfocused_poll: None,
+            unfocused_poll_count: 0,
             dragging_paths: None,
             fav_drag_idx: None,
             fav_drop_target_idx: None,
@@ -374,7 +379,7 @@ impl FilerApp {
         }
     }
 
-    fn poll_filesystem_watcher(&mut self, ctx: &egui::Context) {
+    fn poll_filesystem_watcher(&mut self, ctx: &egui::Context, is_focused: bool) {
         let mut open_dirs = HashSet::new();
         if let Some(tab) = self.tabs.get(self.active_tab_idx) {
             for lane in &tab.lanes {
@@ -385,7 +390,17 @@ impl FilerApp {
                 }
             }
         }
-        self.dir_watcher.sync_watched_dirs(&open_dirs);
+
+        if is_focused {
+            self.dir_watcher.sync_watched_dirs(&open_dirs);
+            self.last_unfocused_poll = None;
+        } else {
+            // 非アクティブ中は監視ハンドルを手放す。子フォルダを監視していると、
+            // エクスプローラー等から親フォルダをリネーム・移動できなくなるため。
+            // 代わりにハンドルを保持しない定期再読み込みで表示を追従させる。
+            self.dir_watcher.sync_watched_dirs(&HashSet::new());
+            self.poll_while_unfocused(ctx, &open_dirs);
+        }
 
         let (changed_dirs, has_pending) = self.dir_watcher.poll_changed_dirs();
         if !changed_dirs.is_empty() {
@@ -396,6 +411,48 @@ impl FilerApp {
         }
         if has_pending {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    /// 非アクティブ中の代替更新：ローカルは 2 秒、ネットワークは 10 秒ごとに裏で再列挙する
+    /// （内容が変わった時だけ表示が更新される）
+    fn poll_while_unfocused(&mut self, ctx: &egui::Context, open_dirs: &HashSet<PathBuf>) {
+        const LOCAL_INTERVAL: Duration = Duration::from_secs(2);
+        const NETWORK_EVERY: u32 = 5;
+
+        ctx.request_repaint_after(LOCAL_INTERVAL);
+        let due = self
+            .last_unfocused_poll
+            .is_none_or(|t| t.elapsed() >= LOCAL_INTERVAL);
+        if self.last_unfocused_poll.is_none() {
+            // 非アクティブになった直後は監視で反映済みなので、次の周期から再読み込みする
+            self.last_unfocused_poll = Some(Instant::now());
+            self.unfocused_poll_count = 0;
+            return;
+        }
+        if !due {
+            return;
+        }
+        self.last_unfocused_poll = Some(Instant::now());
+        self.unfocused_poll_count = self.unfocused_poll_count.wrapping_add(1);
+        let include_network = self.unfocused_poll_count.is_multiple_of(NETWORK_EVERY);
+
+        let mut loads = Vec::new();
+        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+            for lane in &tab.lanes {
+                for col in &lane.columns {
+                    for sec in &col.sections {
+                        if open_dirs.contains(&sec.path)
+                            && (include_network || !file_ops::is_network_path(&sec.path))
+                        {
+                            loads.push((lane.id, sec.path.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        for (lid, p) in loads {
+            file_ops::spawn_poll_directory(&self.rt, self.tx.clone(), lid, p);
         }
     }
 
@@ -814,7 +871,27 @@ impl FilerApp {
                     path,
                     mut entries,
                     error,
+                    keep_lnk_targets,
                 } => {
+                    if keep_lnk_targets {
+                        if let Some(prev) = self.dir_cache.get(&path) {
+                            let known: HashMap<&Path, &PathBuf> = prev
+                                .iter()
+                                .filter_map(|e| {
+                                    e.resolved_dir_target.as_ref().map(|t| (e.path.as_path(), t))
+                                })
+                                .collect();
+                            if !known.is_empty() {
+                                for e in &mut entries {
+                                    if e.resolved_dir_target.is_none() {
+                                        if let Some(t) = known.get(e.path.as_path()) {
+                                            e.resolved_dir_target = Some((*t).clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(err) = error {
                         // 読めなかった時はキャッシュを汚さず、表示中の一覧（あれば）を残したままエラーを示す
                         self.dir_cache.invalidate(&path);
@@ -1329,7 +1406,7 @@ impl eframe::App for FilerApp {
         self.was_window_focused = is_focused;
 
         // 開いているフォルダのリアルタイム監視イベントを処理
-        self.poll_filesystem_watcher(ctx);
+        self.poll_filesystem_watcher(ctx, is_focused);
 
         let mut actions = FrameActions::default();
 

@@ -311,6 +311,8 @@ pub enum AppMessage {
         entries: Vec<DirEntry>,
         /// 列挙に失敗した場合の理由（アクセス拒否・ネットワーク切断など）。空フォルダとは区別する
         error: Option<String>,
+        /// `.lnk` の再解決を省略した列挙か（定期ポーリング用）。true の時は既知の解決結果を引き継ぐ
+        keep_lnk_targets: bool,
     },
     LnkTargetsResolved {
         lane_id: usize,

@@ -384,6 +384,8 @@ fn trash_overwrite_victims(src: &Path, target: &Path) -> Result<(), String> {
     if victims.is_empty() {
         return Ok(());
     }
+    // 退避対象の配下を監視していると退避（＝移動）が拒否されるため、監視を外してから行う
+    let _pause = crate::dir_watcher::pause_watching();
     move_to_trash(&victims).map_err(|e| format!("上書き対象をゴミ箱へ退避できませんでした: {}", e))
 }
 
@@ -659,6 +661,22 @@ pub fn spawn_load_directory(
     lane_id: usize,
     path: PathBuf,
 ) {
+    spawn_load_directory_inner(rt, tx, lane_id, path, true);
+}
+
+/// `.lnk` の解決を省略して再列挙する（非アクティブ中の定期ポーリング用。COM 呼び出しや
+/// 切断中のリンク先確認でワーカーを占有しないため）。既知の解決結果は受信側で引き継ぐ。
+pub fn spawn_poll_directory(rt: &Runtime, tx: Sender<AppMessage>, lane_id: usize, path: PathBuf) {
+    spawn_load_directory_inner(rt, tx, lane_id, path, false);
+}
+
+fn spawn_load_directory_inner(
+    rt: &Runtime,
+    tx: Sender<AppMessage>,
+    lane_id: usize,
+    path: PathBuf,
+    resolve_lnks: bool,
+) {
     rt.spawn_blocking(move || {
         let (entries, error) = match read_directory_entries(&path) {
             Ok(v) => (v, None),
@@ -666,6 +684,7 @@ pub fn spawn_load_directory(
         };
         let lnk_paths: Vec<PathBuf> = entries
             .iter()
+            .filter(|_| resolve_lnks)
             .filter(|e| {
                 !e.is_dir
                     && e.path
@@ -681,6 +700,7 @@ pub fn spawn_load_directory(
             path: path.clone(),
             entries,
             error,
+            keep_lnk_targets: !resolve_lnks,
         });
 
         // `.lnk` ショートカットのフォルダ解決は一覧表示をブロックせず後追いで解決する
@@ -936,6 +956,8 @@ pub fn spawn_planned_transfer(
 ) {
     // ファイル I/O は長時間ブロックするため UI スレッドではなくワーカースレッドで実行する
     rt.spawn_blocking(move || {
+        // 移動は「リネーム」なので、配下のフォルダを監視していると拒否される。実行中は監視を外す
+        let _pause = (action == ClipboardAction::Move).then(crate::dir_watcher::pause_watching);
         let total = count_work_items(&pairs, action);
         let mut completed = 0usize;
         let mut errors = Vec::new();
@@ -1073,6 +1095,7 @@ pub fn spawn_planned_transfer(
 
 pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name: String) {
     rt.spawn_blocking(move || {
+        let _pause = crate::dir_watcher::pause_watching();
         let mut affected = Vec::new();
         if let Some(parent) = from.parent() {
             affected.push(parent.to_path_buf());
@@ -1101,6 +1124,7 @@ pub fn spawn_rename(rt: &Runtime, tx: Sender<AppMessage>, from: PathBuf, to_name
 
 pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
     rt.spawn_blocking(move || {
+        let _pause = crate::dir_watcher::pause_watching();
         let affected: HashSet<PathBuf> = paths
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
@@ -1131,6 +1155,7 @@ pub fn spawn_trash_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathB
 
 pub fn spawn_permanent_delete(rt: &Runtime, tx: Sender<AppMessage>, paths: Vec<PathBuf>) {
     rt.spawn_blocking(move || {
+        let _pause = crate::dir_watcher::pause_watching();
         let mut errors = Vec::new();
         let mut affected = HashSet::new();
         let mut removed_paths = Vec::new();
