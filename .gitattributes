@@ -1,0 +1,4 @@
+# Windows 向けプロジェクトなので、作業フォルダでは CRLF に統一する（リポジトリ内は LF）
+* text=auto eol=crlf
+*.png binary
+*.ico binary
