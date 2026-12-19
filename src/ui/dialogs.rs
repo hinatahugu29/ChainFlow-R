@@ -257,6 +257,26 @@ fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
 }
 
 fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {
+    if let Some(started) = app.closing_after_cancel {
+        // 中断を指示済み：各操作が書きかけの出力を片付けて終わるのを待っている
+        egui::Window::new("⏳ 操作を中断しています")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.label("書きかけのファイルを片付けてから終了します...");
+                ui.weak(format!(
+                    "残り {} 件（最大 {} 秒で終了します）",
+                    app.active_file_ops.len(),
+                    crate::app::CLOSE_AFTER_CANCEL_TIMEOUT
+                        .saturating_sub(started.elapsed())
+                        .as_secs()
+                        + 1
+                ));
+            });
+        return;
+    }
     if !app.confirm_close_during_op {
         return;
     }
@@ -294,8 +314,9 @@ fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {
             op.cancel_flag.store(true, Ordering::Relaxed);
         }
         app.confirm_close_during_op = false;
-        app.allow_close_during_op = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // すぐには閉じず、各操作がキャンセルを受けて後片付け（書きかけファイルの削除など）を
+        // 終えるのを待ってから閉じる（app.rs の update で判定）
+        app.closing_after_cancel = Some(std::time::Instant::now());
     } else if keep_running {
         app.confirm_close_during_op = false;
     }

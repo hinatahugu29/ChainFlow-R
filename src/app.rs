@@ -27,6 +27,8 @@ use crate::ui;
 use crate::undo::{self, UndoStack};
 
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// 「中断して終了」後、各操作の後片付けを待つ最長時間
+pub const CLOSE_AFTER_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct FilerApp {
     pub tabs: Vec<Tab>,
@@ -86,6 +88,8 @@ pub struct FilerApp {
     pub next_op_id: u64,
     pub confirm_close_during_op: bool,
     pub allow_close_during_op: bool,
+    /// 「中断して終了」を選んだ時刻（操作の後片付けが終わったら閉じる）
+    pub closing_after_cancel: Option<Instant>,
     /// 閉じたタブの復元用履歴（Ctrl+Shift+T、最大 10 件）
     pub closed_tabs: Vec<TabSession>,
     /// ステータスバーの一時トースト通知（メッセージ, 表示開始時刻）
@@ -187,6 +191,7 @@ impl FilerApp {
             next_op_id: 1,
             confirm_close_during_op: false,
             allow_close_during_op: false,
+            closing_after_cancel: None,
             closed_tabs: Vec::new(),
             status_toast: None,
             palette_open: false,
@@ -1092,6 +1097,7 @@ impl FilerApp {
             .is_some_and(|p| p.active_conflict.is_some())
             || self.confirm_permanent_delete.is_some()
             || self.confirm_close_during_op
+            || self.closing_after_cancel.is_some()
     }
 
     pub fn execute_permanent_delete(&mut self, paths: Vec<PathBuf>) {
@@ -1510,6 +1516,17 @@ impl eframe::App for FilerApp {
         }
 
         self.process_messages(ctx);
+
+        // 「中断して終了」：全操作が終わる（＝後片付け完了）か、待ち時間を過ぎたら閉じる
+        if let Some(started) = self.closing_after_cancel {
+            if self.active_file_ops.is_empty() || started.elapsed() >= CLOSE_AFTER_CANCEL_TIMEOUT {
+                self.closing_after_cancel = None;
+                self.allow_close_during_op = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
 
         let prev_hovered_lane = self.hovered_lane_idx;
         let prev_hovered_col = self.hovered_col_idx;
