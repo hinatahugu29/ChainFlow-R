@@ -909,10 +909,12 @@ where
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON};
+    use windows::Win32::Storage::FileSystem::{
+        CopyFileExW, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
 
-    const PROGRESS_CONTINUE: u32 = 0;
-    const PROGRESS_CANCEL: u32 = 1;
+    const PROGRESS_CONTINUE: COPYPROGRESSROUTINE_PROGRESS = COPYPROGRESSROUTINE_PROGRESS(0);
+    const PROGRESS_CANCEL: COPYPROGRESSROUTINE_PROGRESS = COPYPROGRESSROUTINE_PROGRESS(1);
     const ERROR_REQUEST_ABORTED: i32 = 1235;
 
     struct Ctx<'a> {
@@ -931,7 +933,7 @@ where
         _h_src: HANDLE,
         _h_dst: HANDLE,
         data: *const core::ffi::c_void,
-    ) -> u32 {
+    ) -> COPYPROGRESSROUTINE_PROGRESS {
         // SAFETY: data は copy_single_file のスタック上の Ctx を指し、CopyFileExW の呼び出し中のみ有効
         let ctx = &mut *(data as *mut Ctx);
         if ctx.cancel.load(AtomicOrdering::Relaxed) {
@@ -962,7 +964,7 @@ where
             Some(progress),
             Some(&mut ctx as *mut Ctx as *const core::ffi::c_void),
             None,
-            0,
+            COPYFILE_FLAGS(0),
         )
     };
     match result {
@@ -1384,7 +1386,6 @@ fn open_path_native(path: &Path) -> Result<(), String> {
 fn open_path_native(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -1410,7 +1411,7 @@ fn open_path_native(path: &Path) -> Result<(), String> {
 
     let shell_execute = |verb: PCWSTR| unsafe {
         ShellExecuteW(
-            HWND::default(),
+            None,
             verb,
             PCWSTR(file_wide.as_ptr()),
             PCWSTR::null(),

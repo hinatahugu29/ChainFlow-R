@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -28,7 +28,7 @@ unsafe fn alloc_hglobal(bytes: &[u8], total_size: usize) -> Result<HGLOBAL> {
     let h_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size)?;
     let ptr = GlobalLock(h_mem) as *mut u8;
     if ptr.is_null() {
-        let _ = GlobalFree(h_mem);
+        let _ = GlobalFree(Some(h_mem));
         return Err(Error::from(E_OUTOFMEMORY));
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len().min(total_size));
@@ -51,11 +51,11 @@ impl DataObject {
     }
 }
 
-impl IDataObject_Impl for DataObject {
+impl IDataObject_Impl for DataObject_Impl {
     fn GetData(&self, pformatetc: *const FORMATETC) -> Result<STGMEDIUM> {
         unsafe {
             let format_etc = &*pformatetc;
-            if !Self::supports(format_etc) {
+            if !DataObject::supports(format_etc) {
                 return Err(Error::from(DV_E_FORMATETC));
             }
 
@@ -100,7 +100,7 @@ impl IDataObject_Impl for DataObject {
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
         unsafe {
             let format_etc = &*pformatetc;
-            if Self::supports(format_etc) {
+            if DataObject::supports(format_etc) {
                 S_OK
             } else {
                 DV_E_FORMATETC
@@ -118,14 +118,14 @@ impl IDataObject_Impl for DataObject {
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> Result<IEnumFORMATETC> {
         if dwdirection == 1 { // DATADIR_GET
-            let enum_format: IEnumFORMATETC = FormatEnumerator { index: Cell::new(0) }.into();
+            let enum_format: IEnumFORMATETC = FormatEnumerator { index: AtomicU32::new(0) }.into();
             Ok(enum_format)
         } else {
             Err(Error::from(E_NOTIMPL))
         }
     }
 
-    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Option<&IAdviseSink>) -> Result<u32> {
+    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Ref<IAdviseSink>) -> Result<u32> {
         Err(Error::from(E_NOTIMPL))
     }
 
@@ -140,10 +140,11 @@ impl IDataObject_Impl for DataObject {
 
 #[implement(IEnumFORMATETC)]
 struct FormatEnumerator {
-    index: Cell<u32>,
+    /// COM オブジェクトは Sync が必要なため Atomic で持つ（実際は単一スレッドから呼ばれる）
+    index: AtomicU32,
 }
 
-impl IEnumFORMATETC_Impl for FormatEnumerator {
+impl IEnumFORMATETC_Impl for FormatEnumerator_Impl {
     fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
         unsafe {
             if celt == 0 || rgelt.is_null() { return E_INVALIDARG; }
@@ -151,7 +152,7 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
             let formats = [CF_HDROP_ID, preferred_drop_effect_format()];
             let mut fetched = 0u32;
             while fetched < celt {
-                let current = self.index.get() as usize;
+                let current = self.index.load(Ordering::Relaxed) as usize;
                 let Some(&cf) = formats.get(current) else {
                     break;
                 };
@@ -163,7 +164,7 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
                     tymed: TYMED_HGLOBAL.0 as u32,
                 };
                 fetched += 1;
-                self.index.set(current as u32 + 1);
+                self.index.store(current as u32 + 1, Ordering::Relaxed);
             }
 
             if !pceltfetched.is_null() {
@@ -175,18 +176,18 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {
-        let new_index = self.index.get() + celt;
-        self.index.set(new_index);
+        let new_index = self.index.load(Ordering::Relaxed).saturating_add(celt);
+        self.index.store(new_index, Ordering::Relaxed);
         if new_index <= 2 { Ok(()) } else { Err(Error::from(S_FALSE)) }
     }
 
     fn Reset(&self) -> Result<()> {
-        self.index.set(0);
+        self.index.store(0, Ordering::Relaxed);
         Ok(())
     }
 
     fn Clone(&self) -> Result<IEnumFORMATETC> {
-        let clone: IEnumFORMATETC = FormatEnumerator { index: Cell::new(self.index.get()) }.into();
+        let clone: IEnumFORMATETC = FormatEnumerator { index: AtomicU32::new(self.index.load(Ordering::Relaxed)) }.into();
         Ok(clone)
     }
 }
@@ -194,7 +195,7 @@ impl IEnumFORMATETC_Impl for FormatEnumerator {
 #[implement(IDropSource)]
 struct DropSource;
 
-impl IDropSource_Impl for DropSource {
+impl IDropSource_Impl for DropSource_Impl {
     fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
@@ -266,7 +267,7 @@ pub fn set_clipboard_files(paths: Vec<PathBuf>, is_cut: bool) {
 /// OS のクリップボードを開く（他アプリが一瞬掴んでいることがあるので数回リトライする）
 fn open_clipboard_with_retry() -> bool {
     for _ in 0..5 {
-        if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+        if unsafe { OpenClipboard(None) }.is_ok() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -303,7 +304,7 @@ pub fn read_clipboard_files() -> std::result::Result<Option<(Vec<PathBuf>, bool)
         let is_cut = GetClipboardData(preferred_drop_effect_format() as u32)
             .ok()
             .and_then(|h| {
-                let hg = HGLOBAL(h.0 as *mut core::ffi::c_void);
+                let hg = HGLOBAL(h.0);
                 let ptr = GlobalLock(hg) as *const u32;
                 if ptr.is_null() {
                     return None;
@@ -361,6 +362,67 @@ pub fn clear_clipboard() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OS のクリップボードを使わずに、COM 実装（IDataObject / IEnumFORMATETC）を直接呼んで確かめる
+    #[test]
+    fn data_object_serves_hdrop_and_drop_effect() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let paths = vec![PathBuf::from(r"C:\テスト\a.txt"), PathBuf::from(r"D:\b")];
+        let obj: IDataObject = DataObject {
+            paths: paths.clone(),
+            drop_effect: DROPEFFECT_MOVE.0,
+        }
+        .into();
+        let fmt = |cf: u16| FORMATETC {
+            cfFormat: cf,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        unsafe {
+            // 対応形式の列挙
+            let en = obj.EnumFormatEtc(1).unwrap();
+            let mut got = [FORMATETC::default(), FORMATETC::default(), FORMATETC::default()];
+            let mut fetched = 0u32;
+            assert_eq!(en.Next(&mut got, Some(&mut fetched)), S_FALSE);
+            assert_eq!(fetched, 2);
+            assert_eq!(got[0].cfFormat, CF_HDROP_ID);
+            assert_eq!(got[1].cfFormat, preferred_drop_effect_format());
+            en.Reset().unwrap();
+            let cloned = en.Clone().unwrap();
+            let mut one = [FORMATETC::default()];
+            assert_eq!(cloned.Next(&mut one, None), S_OK);
+
+            // CF_HDROP の中身
+            assert_eq!(obj.QueryGetData(&fmt(CF_HDROP_ID)), S_OK);
+            let mut medium = obj.GetData(&fmt(CF_HDROP_ID)).unwrap();
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut read = Vec::new();
+            for i in 0..count {
+                let mut buf = vec![0u16; 300];
+                let n = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                read.push(PathBuf::from(OsString::from_wide(&buf[..n])));
+            }
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(read, paths);
+
+            // Preferred DropEffect（切り取り）
+            let mut medium = obj.GetData(&fmt(preferred_drop_effect_format())).unwrap();
+            let ptr = GlobalLock(medium.u.hGlobal) as *const u32;
+            let v = std::ptr::read_unaligned(ptr);
+            let _ = GlobalUnlock(medium.u.hGlobal);
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(v, DROPEFFECT_MOVE.0);
+
+            // 未対応形式は拒否
+            assert_eq!(obj.QueryGetData(&fmt(1)), DV_E_FORMATETC);
+            assert!(obj.GetData(&fmt(1)).is_err());
+        }
+    }
 
     /// 実際の OS クリップボードを書き換えるため既定では実行しない。
     /// 確認するときは `cargo test -- --ignored clipboard_roundtrip` で実行する。

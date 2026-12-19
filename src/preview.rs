@@ -882,12 +882,12 @@ fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, us
 
         let mut bmp = BITMAP::default();
         let got = GetObjectW(
-            hbitmap,
+            hbitmap.into(),
             std::mem::size_of::<BITMAP>() as i32,
             Some((&mut bmp as *mut BITMAP).cast()),
         );
         if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
-            let _ = DeleteObject(hbitmap);
+            let _ = DeleteObject(hbitmap.into());
             return None;
         }
 
@@ -918,7 +918,7 @@ fn load_windows_shell_thumbnail(path: &Path, max_size: i32) -> Option<(usize, us
             DIB_RGB_COLORS,
         );
         let _ = DeleteDC(hdc);
-        let _ = DeleteObject(hbitmap);
+        let _ = DeleteObject(hbitmap.into());
 
         if lines == 0 {
             return None;

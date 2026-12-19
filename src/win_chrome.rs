@@ -38,7 +38,7 @@ pub fn cursor_pos_in_window(hwnd_raw: isize, ctx: &eframe::egui::Context) -> Opt
         return ctx.pointer_latest_pos();
     }
     let mut pt = POINT::default();
-    let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(HWND(hwnd_raw), &mut pt).as_bool() };
+    let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(HWND(hwnd_raw as *mut core::ffi::c_void), &mut pt).as_bool() };
     if !ok {
         return ctx.pointer_latest_pos();
     }
@@ -55,12 +55,13 @@ pub fn cursor_pos_in_window(_hwnd_raw: isize, ctx: &eframe::egui::Context) -> Op
 #[cfg(windows)]
 pub fn apply_dark_title_bar(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 
     if let Ok(handle) = cc.window_handle() {
         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let hwnd = HWND(win32.hwnd.get());
+            let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
             let dark = BOOL::from(true);
             unsafe {
                 let _ = DwmSetWindowAttribute(
