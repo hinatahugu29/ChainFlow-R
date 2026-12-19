@@ -1260,7 +1260,12 @@ impl FilerApp {
                             is_network: true,
                         });
                     } else {
+                        let count = paths.len();
                         file_ops::spawn_trash_delete(&self.rt, self.tx.clone(), paths);
+                        self.show_toast(format!(
+                            "🗑 {} 件をゴミ箱へ移動します（Ctrl+Z で取り消し）",
+                            count
+                        ));
                     }
                 }
             }

@@ -69,39 +69,43 @@ pub fn apply_column_resize(lane: &mut Lane, c_idx: usize, delta: f32) {
     }
 }
 
-/// 現在の操作対象となる (lane_idx, col_idx) を解決する。
-/// ホバー中カラムに選択項目があればそちらを優先し、なければ明示選択（active）、未設定時はホバー位置を使う。
+/// 現在の操作対象となる (lane_idx, col_idx) を解決する（Delete / F2 / Ctrl+C / Ctrl+X など）。
+///
+/// 最後にクリック・キー操作したペイン（active）の選択を最優先する。Miller Columns では
+/// 右ペインを開くために左ペインのフォルダが選択されたまま残るため、マウスが偶然そこに
+/// 乗っているだけで親フォルダが削除対象にならないようにする。
+/// 優先順: 選択のある active → 選択のある hover → active → hover
 fn resolve_target_column(app: &FilerApp) -> Option<(usize, usize)> {
-    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
-        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get(l) {
-                if c < lane.columns.len()
-                    && lane.selected_paths.get(c).is_some_and(|s| !s.is_empty())
-                {
-                    return Some((l, c));
-                }
-            }
-        }
-    }
-    if let (Some(l), Some(c)) = (app.active_lane_idx, app.active_col_idx) {
-        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get(l) {
-                if c < lane.columns.len() {
-                    return Some((l, c));
-                }
-            }
-        }
-    }
-    if let (Some(l), Some(c)) = (app.hovered_lane_idx, app.hovered_col_idx) {
-        if let Some(tab) = app.tabs.get(app.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get(l) {
-                if c < lane.columns.len() {
-                    return Some((l, c));
-                }
-            }
-        }
-    }
-    None
+    resolve_target_column_in(
+        &app.tabs,
+        app.active_tab_idx,
+        app.active_lane_idx.zip(app.active_col_idx),
+        app.hovered_lane_idx.zip(app.hovered_col_idx),
+    )
+}
+
+fn resolve_target_column_in(
+    tabs: &[crate::lane::Tab],
+    tab_idx: usize,
+    active: Option<(usize, usize)>,
+    hovered: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let tab = tabs.get(tab_idx)?;
+    let valid = |pair: Option<(usize, usize)>| {
+        pair.filter(|&(l, c)| tab.lanes.get(l).is_some_and(|lane| c < lane.columns.len()))
+    };
+    let has_selection = |pair: Option<(usize, usize)>| {
+        valid(pair).filter(|&(l, c)| {
+            tab.lanes[l]
+                .selected_paths
+                .get(c)
+                .is_some_and(|s| !s.is_empty())
+        })
+    };
+    has_selection(active)
+        .or_else(|| has_selection(hovered))
+        .or_else(|| valid(active))
+        .or_else(|| valid(hovered))
 }
 
 /// ホバー中のペイン（未ホバー時はアクティブペイン、さらに未設定時は既定ペイン）を返す。
@@ -819,6 +823,59 @@ mod tests {
         assert!(interpret_clipboard_input(base).is_empty());
     }
     use crate::lane::{Column, Section};
+
+    fn tabs_with_selection(left: bool, right: bool) -> Vec<crate::lane::Tab> {
+        use std::collections::HashSet;
+        let mut lane = Lane::new(0, PathBuf::from(r"C:\Work"));
+        lane.columns.push(Column::new(vec![Section::new(PathBuf::from(r"C:\Work"))]));
+        lane.columns.push(Column::new(vec![Section::new(PathBuf::from(r"C:\Work\Proj"))]));
+        let mut l = HashSet::new();
+        if left {
+            l.insert(PathBuf::from(r"C:\Work\Proj"));
+        }
+        let mut r = HashSet::new();
+        if right {
+            r.insert(PathBuf::from(r"C:\Work\Proj\a.txt"));
+        }
+        lane.selected_paths = vec![l, r];
+        vec![crate::lane::Tab {
+            name: "t".into(),
+            lanes: vec![lane],
+            scroll_offset: 0.0,
+            content_height: 0.0,
+            viewport_height: 0.0,
+            last_active_lane_idx: 0,
+            bucket: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn target_column_prefers_active_selection_over_hovered_parent() {
+        // 「左ペインでフォルダ選択 → 右ペインでファイル選択 → マウスは左ペイン上」で Delete
+        let tabs = tabs_with_selection(true, true);
+        assert_eq!(
+            resolve_target_column_in(&tabs, 0, Some((0, 1)), Some((0, 0))),
+            Some((0, 1))
+        );
+        // active に選択が無ければ、選択のある hover を使う
+        let tabs = tabs_with_selection(true, false);
+        assert_eq!(
+            resolve_target_column_in(&tabs, 0, Some((0, 1)), Some((0, 0))),
+            Some((0, 0))
+        );
+        // どちらにも選択が無ければ active
+        let tabs = tabs_with_selection(false, false);
+        assert_eq!(
+            resolve_target_column_in(&tabs, 0, Some((0, 1)), Some((0, 0))),
+            Some((0, 1))
+        );
+        // 範囲外の active は無視して hover を使う
+        let tabs = tabs_with_selection(true, true);
+        assert_eq!(
+            resolve_target_column_in(&tabs, 0, Some((0, 5)), Some((0, 0))),
+            Some((0, 0))
+        );
+    }
 
     #[test]
     fn column_resize_adjusts_target_within_bounds() {

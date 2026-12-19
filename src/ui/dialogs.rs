@@ -152,13 +152,25 @@ fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
             ui.label("この操作は元に戻せません。");
             ui.add_space(6.0);
 
+            // どのフォルダの項目かを必ず示す（同じ場所なら 1 行にまとめる）
+            let first_parent = paths.first().and_then(|p| p.parent());
+            let single_parent = paths.iter().all(|p| p.parent() == first_parent);
+            if single_parent {
+                if let Some(parent) = first_parent {
+                    ui.label(
+                        egui::RichText::new(format!("場所: {}", parent.display())).weak(),
+                    );
+                }
+            }
+
             egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                 for p in paths.iter().take(20) {
-                    ui.label(
-                        p.file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("(不明)"),
-                    );
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("(不明)");
+                    if single_parent {
+                        ui.label(name);
+                    } else {
+                        ui.label(p.display().to_string());
+                    }
                 }
                 if paths.len() > 20 {
                     ui.weak(format!("... 他 {} 件", paths.len() - 20));
