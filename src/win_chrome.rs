@@ -86,3 +86,15 @@ pub fn apply_dark_title_bar(cc: &eframe::CreationContext<'_>) {
 
 #[cfg(not(windows))]
 pub fn apply_dark_title_bar(_cc: &eframe::CreationContext<'_>) {}
+
+/// Windows では Intel 内蔵 GPU + Vulkan スワップチェーン切替時の画面ちらつきを避けるため、
+/// 環境変数 `WGPU_BACKEND` が未指定なら DirectX 12 を既定バックエンドにする。
+pub fn default_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    #[cfg(windows)]
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    }
+    wgpu_options
+}

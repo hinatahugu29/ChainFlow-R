@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options: win_chrome::default_wgpu_options(),
         ..Default::default()
     };
 
