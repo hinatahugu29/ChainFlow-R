@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::search::types::{SearchEntry, SearchMessage};
+use crate::lane::natural_cmp;
+use crate::search::types::{KindFilter, SearchEntry, SearchMessage, SearchView, SortKey};
 
-/// 指定フォルダ以下を走査してスナップショットを作る。`cancel` が立ったら途中で打ち切り、結果は送らない。
 fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> SearchEntry {
     let name = path
         .file_name()
@@ -24,13 +24,14 @@ fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> SearchEntry {
     SearchEntry {
         name,
         path,
-        size: meta.len(),
+        is_dir: meta.is_dir(),
+        size: if meta.is_dir() { 0 } else { meta.len() },
         mtime,
         norm_name,
     }
 }
 
-/// `root` 以下のファイルを並列に列挙する。中止された場合は None。
+/// `root` 以下のファイルとフォルダを並列に列挙する。中止された場合は None。
 ///
 /// Windows の `std::fs::DirEntry::metadata()` は列挙（FindNextFile）で得た情報をそのまま使うため、
 /// ファイル 1 件ごとに追加の問い合わせが発生しない（jwalk の `metadata()` は毎回 stat していた）。
@@ -63,33 +64,37 @@ fn walk_dir(
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files = Vec::new();
+    let mut found = Vec::new();
     let mut subdirs = Vec::new();
     for entry in read.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
+        // シンボリックリンク・ジャンクションは is_dir/is_file のどちらでもないため辿らない
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
         if ft.is_dir() {
-            subdirs.push(entry.path());
-        } else if ft.is_file() {
-            if let Ok(meta) = entry.metadata() {
-                files.push(make_entry(entry.path(), &meta));
-                let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_multiple_of(PROGRESS_STEP) {
-                    on_progress(n);
-                }
+            subdirs.push(path.clone());
+        }
+        if let Ok(meta) = entry.metadata() {
+            found.push(make_entry(path, &meta));
+            let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(PROGRESS_STEP) {
+                on_progress(n);
             }
         }
-        // シンボリックリンク・ジャンクションは is_dir/is_file のどちらでもないため辿らない
     }
     let nested: Vec<Vec<SearchEntry>> = subdirs
         .par_iter()
         .map(|d| walk_dir(d, cancel, count, on_progress))
         .collect();
     for mut v in nested {
-        files.append(&mut v);
+        found.append(&mut v);
     }
-    files
+    found
 }
 
+/// 指定フォルダ以下を走査してスナップショットを作る。`cancel` が立ったら途中で打ち切り、結果は送らない。
 pub fn spawn_snapshot_worker(
     tab_id: usize,
     root_path: PathBuf,
@@ -128,6 +133,37 @@ pub fn spawn_snapshot_worker(
         });
         repaint();
     });
+}
+
+/// 検索語・種類で絞り込み、指定があれば並べ替える
+pub fn apply_view(snapshot: &[Arc<SearchEntry>], view: &SearchView) -> Vec<Arc<SearchEntry>> {
+    let mut found = filter_snapshot(snapshot, &view.query);
+    match view.kind {
+        KindFilter::All => {}
+        KindFilter::Files => found.retain(|e| !e.is_dir),
+        KindFilter::Folders => found.retain(|e| e.is_dir),
+    }
+    if let Some((key, desc)) = view.sort {
+        found.par_sort_by(|a, b| {
+            let by_name = || natural_cmp(&a.name, &b.name);
+            let order = match key {
+                SortKey::Name => by_name(),
+                SortKey::Folder => natural_cmp(
+                    &a.path.parent().unwrap_or(&a.path).to_string_lossy(),
+                    &b.path.parent().unwrap_or(&b.path).to_string_lossy(),
+                )
+                .then_with(by_name),
+                SortKey::Size => a.size.cmp(&b.size).then_with(by_name),
+                SortKey::Date => a.mtime.cmp(&b.mtime).then_with(by_name),
+            };
+            if desc {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+    }
+    found
 }
 
 /// メモリ内のキャッシュを並列フィルタリングする
@@ -192,6 +228,7 @@ mod tests {
         Arc::new(SearchEntry {
             name: name.to_string(),
             path: PathBuf::from(format!("C:\\test\\{}", name)),
+            is_dir: false,
             size: 10,
             mtime: 0,
             norm_name: name.nfkc().collect::<String>().to_lowercase(),
@@ -226,6 +263,47 @@ mod tests {
     }
 
     #[test]
+    fn view_filters_by_kind_and_sorts() {
+        let make = |name: &str, is_dir, size, mtime| {
+            Arc::new(SearchEntry {
+                is_dir,
+                size,
+                mtime,
+                ..(*entry(name)).clone()
+            })
+        };
+        let snap = vec![
+            make("file10", false, 5, 30),
+            make("file2", false, 9, 10),
+            make("dir", true, 0, 20),
+        ];
+        let names = |kind, sort| {
+            let view = SearchView {
+                query: "*".into(),
+                kind,
+                sort,
+            };
+            apply_view(&snap, &view)
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(KindFilter::Folders, None), ["dir"]);
+        assert_eq!(
+            names(KindFilter::Files, Some((SortKey::Name, false))),
+            ["file2", "file10"]
+        );
+        assert_eq!(
+            names(KindFilter::All, Some((SortKey::Size, true))),
+            ["file2", "file10", "dir"]
+        );
+        assert_eq!(
+            names(KindFilter::All, Some((SortKey::Date, false))),
+            ["file2", "dir", "file10"]
+        );
+    }
+
+    #[test]
     fn collect_entries_lists_nested_files_with_metadata() {
         let root = std::env::temp_dir().join(format!("chainflow_r_walk_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -236,10 +314,14 @@ mod tests {
         let mut got = collect_entries(&root, &AtomicBool::new(false), &|_| {}).unwrap();
         got.sort_by(|x, y| x.name.cmp(&y.name));
         let names: Vec<&str> = got.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["Deep.TXT", "top.txt"]);
-        assert_eq!(got[1].size, 5);
+        assert_eq!(names, vec!["Deep.TXT", "a", "b", "top.txt"]);
+        assert_eq!(
+            got.iter().map(|e| e.is_dir).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+        assert_eq!(got[3].size, 5);
         assert_eq!(got[0].norm_name, "deep.txt");
-        assert!(got[1].mtime > 0);
+        assert!(got[3].mtime > 0);
 
         assert!(collect_entries(&root, &AtomicBool::new(true), &|_| {}).is_none());
         let _ = std::fs::remove_dir_all(&root);

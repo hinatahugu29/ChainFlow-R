@@ -244,6 +244,8 @@ fn show_section(
         };
         let mut rstate = EntryRowState {
             renaming_path: st.renaming_path,
+            rename_unseen_frames: st.rename_unseen_frames,
+            rename_selected: &mut st.out.rename_selected,
             dragging_paths: st.dragging_paths,
             fav_drag_idx: st.fav_drag_idx,
             active_lane_idx: st.active_lane_idx,

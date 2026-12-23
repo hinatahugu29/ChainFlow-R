@@ -1,3 +1,4 @@
+pub mod batch_rename_dialog;
 pub mod dialogs;
 pub mod lane_view;
 pub mod minimap;

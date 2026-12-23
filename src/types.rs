@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use crate::file_ops::{DiskSpace, PlannedTransfer, SpaceShortage};
+use crate::folder_size::FolderSize;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
@@ -272,6 +275,14 @@ pub struct PendingTransfer {
     pub active_conflict: Option<ConflictPrompt>,
 }
 
+/// 空き容量不足の確認
+#[derive(Clone, Debug)]
+pub struct LowSpacePrompt {
+    pub op_id: u64,
+    pub plan: PlannedTransfer,
+    pub shortage: SpaceShortage,
+}
+
 #[derive(Clone, Debug)]
 pub struct PermanentDeletePrompt {
     pub paths: Vec<PathBuf>,
@@ -288,15 +299,23 @@ pub enum FileOpAction {
     DeletePermanently(Vec<PathBuf>),
     MoveTo(Vec<PathBuf>, PathBuf),
     CopyTo(Vec<PathBuf>, PathBuf),
-    CreateEntry { is_dir: bool, target: PathBuf },
+    CreateEntry {
+        is_dir: bool,
+        target: PathBuf,
+    },
     Open(PathBuf),
+    OpenMany(Vec<PathBuf>),
+    /// `(現在のパス, 新しいパス)` の組をまとめて変更する
+    BatchRename(Vec<(PathBuf, PathBuf)>),
+    /// 選択中のフォルダを含む合計サイズを数える
+    MeasureSize(Vec<PathBuf>),
     Reveal(PathBuf),
     ConvertToPdf(Vec<PathBuf>),
     CompressToZip(Vec<PathBuf>),
     ExtractZip(Vec<PathBuf>),
 }
 
-use crate::undo::UndoRecord;
+use crate::undo::{UndoDirection, UndoRecord};
 
 #[derive(Clone, Debug)]
 pub struct ActiveFileOp {
@@ -306,6 +325,9 @@ pub struct ActiveFileOp {
     pub total: usize,
     pub current_item: String,
     pub cancel_flag: Arc<AtomicBool>,
+    /// 途中で止められる操作か（ゴミ箱への移動など、OS に任せる処理は止められない）
+    pub cancellable: bool,
+    pub started: std::time::Instant,
 }
 
 #[derive(Debug)]
@@ -319,9 +341,32 @@ pub enum AppMessage {
         /// `.lnk` の再解決を省略した列挙か（定期ポーリング用）。true の時は既知の解決結果を引き継ぐ
         keep_lnk_targets: bool,
     },
-    /// Undo の完了通知（`FileOperationFinished` の直後に送られる）
+    /// 取り消し・やり直しの完了通知（`FileOperationFinished` の直後に送られる）
     UndoCompleted {
-        ok: bool,
+        direction: UndoDirection,
+        /// 失敗した分だけの記録（もう一度試せるように履歴へ戻す）
+        retry: Option<UndoRecord>,
+        /// 今行ったことを逆向きに行う記録
+        inverse: Option<UndoRecord>,
+    },
+    /// 空き容量が足りないため、転送を始めずに確認を求める
+    TransferNeedsSpace {
+        op_id: u64,
+        plan: PlannedTransfer,
+        shortage: SpaceShortage,
+    },
+    SizeMeasured {
+        job_id: u64,
+        size: FolderSize,
+        done: bool,
+    },
+    DriveSpace {
+        drive: PathBuf,
+        space: Option<DiskSpace>,
+    },
+    /// 他のプロセス（search.exe）から「この場所を開いて」と頼まれた
+    OpenRequested {
+        path: PathBuf,
     },
     LnkTargetsResolved {
         lane_id: usize,

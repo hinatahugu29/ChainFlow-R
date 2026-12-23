@@ -101,13 +101,41 @@ fn show_error_bar(app: &mut FilerApp, ui: &mut egui::Ui) {
         if app.last_errors.len() > 1 {
             ui.weak(format!("（他 {} 件）", app.last_errors.len() - 1));
         }
+        if app.last_errors.len() > 1 {
+            let label = if app.errors_expanded {
+                "一覧をたたむ"
+            } else {
+                "すべて表示"
+            };
+            if ui.small_button(label).clicked() {
+                app.errors_expanded = !app.errors_expanded;
+            }
+            if ui.small_button("すべてコピー").clicked() {
+                ui.ctx().copy_text(app.last_errors.join("\n"));
+            }
+        }
         if ui.small_button("閉じる").clicked() {
             dismiss = true;
         }
     });
+    if app.errors_expanded && app.last_errors.len() > 1 {
+        egui::ScrollArea::vertical()
+            .id_salt("error_list")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                for e in &app.last_errors[1..] {
+                    ui.label(
+                        egui::RichText::new(e)
+                            .small()
+                            .color(egui::Color32::LIGHT_RED),
+                    );
+                }
+            });
+    }
     ui.separator();
     if dismiss {
         app.last_errors.clear();
+        app.errors_expanded = false;
     }
 }
 
@@ -138,6 +166,7 @@ struct LaneOutputs {
     next_hovered_col: Option<usize>,
     ext_drop_target: Option<PathBuf>,
     bucket_toggle_path: Option<PathBuf>,
+    rename_selected: Option<(usize, usize)>,
 }
 
 /// レーンの描画中に書き換える状態（`FilerApp` のうちタブ以外のフィールドと、描画結果）
@@ -150,6 +179,7 @@ pub(super) struct LaneFrameState<'a> {
     last_errors: &'a mut Vec<String>,
     scroll_to_row: &'a mut Option<(usize, usize, usize)>,
     renaming_path: &'a mut Option<(PathBuf, String, bool)>,
+    rename_unseen_frames: &'a mut u8,
     dragging_paths: &'a mut Option<Vec<PathBuf>>,
     fav_drag_idx: Option<usize>,
     next_selection: &'a mut Option<PendingSelection>,
@@ -236,6 +266,7 @@ pub fn show_central_lanes(
                     last_errors: &mut app.last_errors,
                     scroll_to_row: &mut app.scroll_to_row,
                     renaming_path: &mut app.renaming_path,
+                    rename_unseen_frames: &mut app.rename_unseen_frames,
                     dragging_paths: &mut app.dragging_paths,
                     fav_drag_idx: app.fav_drag_idx,
                     next_selection: &mut app.next_selection,
@@ -297,6 +328,9 @@ pub fn show_central_lanes(
         } else {
             app.lane_go_forward(l_idx);
         }
+    }
+    if let Some((l_idx, c_idx)) = out.rename_selected {
+        app.begin_rename(l_idx, c_idx);
     }
     if let Some(l_idx) = out.refresh_lane_idx {
         app.refresh_lane(l_idx);

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crate::app::FilerApp;
 use crate::lane::Lane;
 use crate::types::{FileOpAction, FilterMode, PaletteMode, SortMode, ViewMode};
+use crate::undo::UndoDirection;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathCopyKind {
@@ -145,24 +146,6 @@ fn collect_selected_paths(app: &FilerApp, l_idx: usize, c_idx: usize) -> Vec<Pat
         .unwrap_or_default()
 }
 
-/// カラム内の一覧から該当パスの項目を探す（I/O なし）
-fn find_entry<'a>(
-    app: &'a FilerApp,
-    l_idx: usize,
-    c_idx: usize,
-    path: &std::path::Path,
-) -> Option<&'a crate::types::DirEntry> {
-    app.tabs
-        .get(app.active_tab_idx)?
-        .lanes
-        .get(l_idx)?
-        .columns
-        .get(c_idx)?
-        .sections
-        .iter()
-        .find_map(|s| s.entries.iter().find(|e| e.path == path))
-}
-
 fn first_section_path(app: &FilerApp, l_idx: usize, c_idx: usize) -> Option<PathBuf> {
     app.tabs
         .get(app.active_tab_idx)
@@ -172,7 +155,6 @@ fn first_section_path(app: &FilerApp, l_idx: usize, c_idx: usize) -> Option<Path
         .map(|s| s.path.clone())
 }
 
-/// グローバルショートカットおよびホバーカラム操作を一元的に処理する
 /// egui-winit は Ctrl+C / Ctrl+X / Ctrl+V / Shift+Delete をキー入力（`key_pressed`）ではなく
 /// `Copy` / `Cut` / `Paste` イベントへ変換するため、それらを解釈してファイル操作に対応付ける。
 /// （0.38 以降、Ctrl+Shift+C は `Copy` にならず通常のキー入力として届くので、そちらも見る）
@@ -255,18 +237,44 @@ fn read_clipboard_input(ctx: &egui::Context, ctrl_v_pressed: bool) -> ClipboardI
     })
 }
 
+/// グローバルショートカットおよびホバーカラム操作を一元的に処理する
 pub fn handle_global_shortcuts(
     app: &mut FilerApp,
     ctx: &egui::Context,
     actions: &mut FrameActions,
 ) {
-    let active_tab_idx = app.active_tab_idx;
-
     // Ctrl+V の押下状態は毎フレーム追従させる（早期 return より前に行う）
     let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
     let ctrl_v_pressed =
         crate::drag_handler::poll_ctrl_v(&mut app.ctrl_v_was_down) && window_focused;
 
+    handle_always_available(app, ctx);
+
+    // モーダルダイアログ・パレット・リネーム中は以下のショートカットを抑制
+    if app.has_modal_dialog() || app.palette_open || app.renaming_path.is_some() {
+        return;
+    }
+    if handle_view_toggles(app, ctx) {
+        return;
+    }
+    // テキスト入力中はファイル操作・単一キーを抑制
+    if ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    if handle_tabs_and_lanes(app, ctx) || handle_undo_redo(app, ctx) || handle_history(app, ctx) {
+        return;
+    }
+    handle_navigation(app, ctx);
+    handle_file_operations(app, ctx, ctrl_v_pressed, actions);
+    toggle_favorite(app, ctx);
+    if open_column_filter(app, ctx) {
+        return;
+    }
+    handle_hovered_column(app, ctx, actions);
+}
+
+/// パレット・検索・セッション保存など、いつでも効くもの
+fn handle_always_available(app: &mut FilerApp, ctx: &egui::Context) {
     // コマンドパレット / 検索パレット / セッション保存（常に有効）
     if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
         app.palette_open = !app.palette_open;
@@ -297,12 +305,10 @@ pub fn handle_global_shortcuts(
         }
         app.mark_session_dirty();
     }
+}
 
-    // モーダルダイアログ・パレット・リネーム中は以下のショートカットを抑制
-    if app.has_modal_dialog() || app.palette_open || app.renaming_path.is_some() {
-        return;
-    }
-
+/// プレビュー開閉とアドレスバー。処理したら `true`（残りのショートカットを見ない）
+fn handle_view_toggles(app: &mut FilerApp, ctx: &egui::Context) -> bool {
     // プレビューペイン開閉 (Alt+P) / アドレスバーへフォーカス (Alt+D)
     if ctx.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -311,7 +317,7 @@ pub fn handle_global_shortcuts(
         ))
     }) {
         app.toggle_preview();
-        return;
+        return true;
     }
     if ctx.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -322,14 +328,13 @@ pub fn handle_global_shortcuts(
         if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.focus_address_bar_lane_idx = Some(l_idx);
         }
-        return;
+        return true;
     }
+    false
+}
 
-    // テキスト入力中はファイル操作・単一キーを抑制
-    if ctx.egui_wants_keyboard_input() {
-        return;
-    }
-
+fn handle_tabs_and_lanes(app: &mut FilerApp, ctx: &egui::Context) -> bool {
+    let active_tab_idx = app.active_tab_idx;
     // タブ・レーン操作
     if ctx.input_mut(|i| {
         i.modifiers.ctrl
@@ -340,7 +345,7 @@ pub fn handle_global_shortcuts(
             )
     }) {
         app.prev_tab();
-        return;
+        return true;
     }
     if ctx.input_mut(|i| {
         i.modifiers.ctrl
@@ -348,7 +353,7 @@ pub fn handle_global_shortcuts(
             && i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)
     }) {
         app.next_tab();
-        return;
+        return true;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::T) && i.modifiers.ctrl && i.modifiers.shift) {
         app.reopen_closed_tab();
@@ -373,13 +378,30 @@ pub fn handle_global_shortcuts(
     if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
         app.show_quick_look = !app.show_quick_look;
     }
+    false
+}
 
-    // Undo (Ctrl+Z)
-    if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
-        app.trigger_undo();
-        return;
+/// 取り消し (Ctrl+Z) / やり直し (Ctrl+Y, Ctrl+Shift+Z)
+fn handle_undo_redo(app: &mut FilerApp, ctx: &egui::Context) -> bool {
+    let direction = ctx.input(|i| {
+        if !i.modifiers.ctrl {
+            None
+        } else if i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))
+        {
+            Some(UndoDirection::Redo)
+        } else if i.key_pressed(egui::Key::Z) {
+            Some(UndoDirection::Undo)
+        } else {
+            None
+        }
+    });
+    if let Some(direction) = direction {
+        app.trigger_undo(direction);
     }
+    direction.is_some()
+}
 
+fn handle_history(app: &mut FilerApp, ctx: &egui::Context) -> bool {
     // 強制リフレッシュ (F5)
     if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
         app.force_refresh_all();
@@ -390,15 +412,18 @@ pub fn handle_global_shortcuts(
         if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.lane_go_back(l_idx);
         }
-        return;
+        return true;
     }
     if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
         if let Some((l_idx, _)) = resolve_hovered_or_active_column(app) {
             app.lane_go_forward(l_idx);
         }
-        return;
+        return true;
     }
+    false
+}
 
+fn handle_navigation(app: &mut FilerApp, ctx: &egui::Context) {
     // キーボード駆動ナビゲーション (↑↓←→ / Backspace / Esc)
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
         navigate_vertical(app, 1);
@@ -418,7 +443,14 @@ pub fn handle_global_shortcuts(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !app.show_quick_look {
         clear_active_selection(app);
     }
+}
 
+fn handle_file_operations(
+    app: &mut FilerApp,
+    ctx: &egui::Context,
+    ctrl_v_pressed: bool,
+    actions: &mut FrameActions,
+) {
     // ペイン単位ショートカット（Ctrl+A / Ctrl+V はホバー中ペインを最優先）
     if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::A)) {
         if let Some((l_idx, c_idx)) = resolve_hovered_or_active_column(app) {
@@ -482,32 +514,41 @@ pub fn handle_global_shortcuts(
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
-            let paths = collect_selected_paths(app, l_idx, c_idx);
-            if let Some(path) = paths.into_iter().next() {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                app.renaming_path = Some((path, name, true));
-            }
+            app.begin_rename(l_idx, c_idx);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let paths = collect_selected_paths(app, l_idx, c_idx);
-            if let Some(path) = paths.into_iter().next() {
-                // 一覧取得時の情報で判定し、UI スレッドで stat しない（切断中の SMB で固まらない）
-                let is_dir_like = find_entry(app, l_idx, c_idx, &path)
-                    .map(|e| e.is_dir_like())
-                    .or_else(|| app.path_is_dir_cache.get(&path).copied());
-                match is_dir_like {
-                    Some(true) => navigate_right(app),
-                    Some(false) => actions.deferred_file_op = Some(FileOpAction::Open(path)),
-                    None => {}
-                }
-            }
+            open_selected(app, l_idx, c_idx, actions);
         }
     }
+}
 
+/// 選択中の項目を開く。複数ある時は、並んでいる順にファイルだけを開く
+fn open_selected(app: &mut FilerApp, l_idx: usize, c_idx: usize, actions: &mut FrameActions) {
+    /// エクスプローラーと同じ上限（誤って大量のアプリを起動しないため）
+    const MAX_OPEN: usize = 15;
+
+    let entries = app.selected_entries_in_order(l_idx, c_idx);
+    if let [only] = entries.as_slice() {
+        if only.is_dir_like() {
+            navigate_right(app);
+        } else {
+            actions.deferred_file_op = Some(FileOpAction::Open(only.path.clone()));
+        }
+        return;
+    }
+    let files: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir_like())
+        .map(|e| e.path)
+        .collect();
+    if files.len() > MAX_OPEN {
+        app.show_toast(format!("一度に開けるのは {} 件までです", MAX_OPEN));
+    } else if !files.is_empty() {
+        actions.deferred_file_op = Some(FileOpAction::OpenMany(files));
+    }
+}
+
+fn toggle_favorite(app: &mut FilerApp, ctx: &egui::Context) {
     // お気に入りトグル (F): ホバー中またはアクティブなカラムのフォルダを登録/解除
     if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::F)) {
         if let Some((l_idx, c_idx)) = app
@@ -521,7 +562,10 @@ pub fn handle_global_shortcuts(
             }
         }
     }
+}
 
+fn open_column_filter(app: &mut FilerApp, ctx: &egui::Context) -> bool {
+    let active_tab_idx = app.active_tab_idx;
     // ホバー中（またはアクティブ）カラムの絞り込み窓を開く (/)
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
         if let Some((l_idx, c_idx)) = app
@@ -537,11 +581,15 @@ pub fn handle_global_shortcuts(
             {
                 col.filter_open = true;
                 app.focus_col_filter = Some((l_idx, c_idx));
-                return;
+                return true;
             }
         }
     }
+    false
+}
 
+fn handle_hovered_column(app: &mut FilerApp, ctx: &egui::Context, actions: &mut FrameActions) {
+    let active_tab_idx = app.active_tab_idx;
     // ホバー中カラムに対するホイールリサイズ・左右スクロール・ソート/フィルタ切替
     if let (Some(l_idx), Some(c_idx)) = (app.hovered_lane_idx, app.hovered_col_idx) {
         let is_ctrl = ctx.input(|i| i.modifiers.ctrl);
@@ -595,64 +643,76 @@ pub fn handle_global_shortcuts(
                 }
             }
         } else {
-            let mut changed = false;
-            if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
-                if let Some(lane) = tab.lanes.get_mut(l_idx) {
-                    let lane_id = lane.id;
-                    if let Some(col) = lane.columns.get_mut(c_idx) {
-                        if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
-                            if let Some(sec) = col.sections.get_mut(0) {
-                                if let Some(parent) = sec.path.parent().map(PathBuf::from) {
-                                    sec.clear_for_reload(Some(parent.clone()));
-                                    col.filter_query.clear();
-                                    col.filter_open = false;
-                                    actions.deferred_load = Some((lane_id, parent));
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::A)) {
-                            col.sort_mode = SortMode::Name;
-                            col.sort_desc = !col.sort_desc;
-                            changed = true;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-                            col.sort_mode = SortMode::Extension;
-                            col.sort_desc = !col.sort_desc;
-                            changed = true;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-                            col.sort_mode = SortMode::Date;
-                            col.sort_desc = !col.sort_desc;
-                            changed = true;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::X) && !i.modifiers.ctrl) {
-                            col.sort_mode = SortMode::Size;
-                            col.sort_desc = !col.sort_desc;
-                            changed = true;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::D)) {
-                            col.filter_mode = match col.filter_mode {
-                                FilterMode::All => FilterMode::FoldersOnly,
-                                FilterMode::FoldersOnly => FilterMode::FilesOnly,
-                                FilterMode::FilesOnly => FilterMode::All,
-                            };
-                            changed = true;
-                        }
-                        if ctx.input(|i| i.key_pressed(egui::Key::E)) {
-                            col.view_mode = match col.view_mode {
-                                ViewMode::Compact => ViewMode::Detailed,
-                                ViewMode::Detailed => ViewMode::Compact,
-                            };
+            handle_column_keys(app, ctx, l_idx, c_idx, actions);
+        }
+    }
+}
+
+/// ホバー中カラムの単一キー操作（ソート・フィルタ・表示切替・親フォルダへ）
+fn handle_column_keys(
+    app: &mut FilerApp,
+    ctx: &egui::Context,
+    l_idx: usize,
+    c_idx: usize,
+    actions: &mut FrameActions,
+) {
+    let active_tab_idx = app.active_tab_idx;
+    let mut changed = false;
+    if let Some(tab) = app.tabs.get_mut(active_tab_idx) {
+        if let Some(lane) = tab.lanes.get_mut(l_idx) {
+            let lane_id = lane.id;
+            if let Some(col) = lane.columns.get_mut(c_idx) {
+                if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
+                    if let Some(sec) = col.sections.get_mut(0) {
+                        if let Some(parent) = sec.path.parent().map(PathBuf::from) {
+                            sec.clear_for_reload(Some(parent.clone()));
+                            col.filter_query.clear();
+                            col.filter_open = false;
+                            actions.deferred_load = Some((lane_id, parent));
                             changed = true;
                         }
                     }
                 }
-            }
-            if changed {
-                app.mark_session_dirty();
+                if ctx.input(|i| i.key_pressed(egui::Key::A)) {
+                    col.sort_mode = SortMode::Name;
+                    col.sort_desc = !col.sort_desc;
+                    changed = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                    col.sort_mode = SortMode::Extension;
+                    col.sort_desc = !col.sort_desc;
+                    changed = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                    col.sort_mode = SortMode::Date;
+                    col.sort_desc = !col.sort_desc;
+                    changed = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::X) && !i.modifiers.ctrl) {
+                    col.sort_mode = SortMode::Size;
+                    col.sort_desc = !col.sort_desc;
+                    changed = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::D)) {
+                    col.filter_mode = match col.filter_mode {
+                        FilterMode::All => FilterMode::FoldersOnly,
+                        FilterMode::FoldersOnly => FilterMode::FilesOnly,
+                        FilterMode::FilesOnly => FilterMode::All,
+                    };
+                    changed = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+                    col.view_mode = match col.view_mode {
+                        ViewMode::Compact => ViewMode::Detailed,
+                        ViewMode::Detailed => ViewMode::Compact,
+                    };
+                    changed = true;
+                }
             }
         }
+    }
+    if changed {
+        app.mark_session_dirty();
     }
 }
 

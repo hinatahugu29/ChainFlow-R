@@ -1,8 +1,9 @@
 use eframe::egui;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::app::FilerApp;
-use crate::types::{ClipboardAction, ConflictResolution};
+use crate::types::{ActiveFileOp, ClipboardAction, ConflictResolution};
 use crate::ui::theme::format_size;
 
 /// 同名衝突確認・完全削除確認・操作進捗・実行中終了ガードを描画する
@@ -10,6 +11,7 @@ pub fn show_dialogs(app: &mut FilerApp, ctx: &egui::Context) {
     show_conflict_dialog(app, ctx);
     show_permanent_delete_dialog(app, ctx);
     show_progress_overlay(app, ctx);
+    show_low_space_dialog(app, ctx);
     show_close_guard_dialog(app, ctx);
 }
 
@@ -209,15 +211,62 @@ fn show_permanent_delete_dialog(app: &mut FilerApp, ctx: &egui::Context) {
     }
 }
 
+fn show_low_space_dialog(app: &mut FilerApp, ctx: &egui::Context) {
+    let Some(prompt) = app.low_space_prompts.front() else {
+        return;
+    };
+    let mut answer = None;
+    egui::Window::new("⚠ 空き容量が足りません")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(format!("コピー先: {}", prompt.shortage.dir.display()));
+            ui.label(format!(
+                "必要: {}　空き: {}",
+                format_size(prompt.shortage.needed),
+                format_size(prompt.shortage.free)
+            ));
+            ui.weak("まだ何もコピーしていません。");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("キャンセル").clicked()
+                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    answer = Some(false);
+                }
+                if ui.button("それでも実行").clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+    if let Some(proceed) = answer {
+        app.answer_low_space(proceed);
+    }
+}
+
 fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
+    // すぐ終わる操作でちらつかないよう、少し続いたものだけを表示する
+    const SHOW_AFTER: Duration = Duration::from_millis(300);
+
     if app.active_file_ops.is_empty() {
         return;
     }
+    ctx.request_repaint_after(Duration::from_millis(100));
+    let ops: Vec<&ActiveFileOp> = app
+        .active_file_ops
+        .iter()
+        .filter(|op| op.started.elapsed() >= SHOW_AFTER)
+        .collect();
+    if ops.is_empty() {
+        return;
+    }
 
-    let title = if app.active_file_ops.len() == 1 {
-        format!("⏳ {}", app.active_file_ops[0].label)
+    let title = if ops.len() == 1 {
+        format!("⏳ {}", ops[0].label)
     } else {
-        format!("⏳ 実行中の操作 ({} 件)", app.active_file_ops.len())
+        format!("⏳ 実行中の操作 ({} 件)", ops.len())
     };
     let mut cancel_ids: Vec<u64> = Vec::new();
 
@@ -227,28 +276,30 @@ fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -32.0))
         .default_width(360.0)
         .show(ctx, |ui| {
-            for (idx, op) in app.active_file_ops.iter().enumerate() {
+            for (idx, op) in ops.iter().enumerate() {
                 if idx > 0 {
                     ui.separator();
                 }
-                if app.active_file_ops.len() > 1 {
+                if ops.len() > 1 {
                     ui.label(egui::RichText::new(&op.label).small().strong());
                 }
-                let ratio = if op.total > 0 {
-                    (op.completed as f32 / op.total as f32).clamp(0.0, 1.0)
+                if op.total > 0 {
+                    let ratio = (op.completed as f32 / op.total as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(ratio)
+                            .text(format!("{} / {}", op.completed, op.total))
+                            .animate(true),
+                    );
                 } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(ratio)
-                        .text(format!("{} / {}", op.completed, op.total))
-                        .animate(true),
-                );
+                    ui.add(egui::Spinner::new());
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.weak(&op.current_item);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("中断").clicked() {
+                        if op.cancel_flag.load(Ordering::Relaxed) {
+                            ui.weak("中断しています...");
+                        } else if op.cancellable && ui.button("中断").clicked() {
                             cancel_ids.push(op.id);
                         }
                     });
@@ -261,7 +312,6 @@ fn show_progress_overlay(app: &mut FilerApp, ctx: &egui::Context) {
             active.cancel_flag.store(true, Ordering::Relaxed);
         }
     }
-    ctx.request_repaint();
 }
 
 fn show_close_guard_dialog(app: &mut FilerApp, ctx: &egui::Context) {

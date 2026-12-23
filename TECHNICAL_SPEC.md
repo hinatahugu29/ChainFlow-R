@@ -94,11 +94,14 @@ FilerApp
 
 | 機能 | 使用 Win32 / COM API | モジュール | 目的 |
 | :--- | :--- | :--- | :--- |
-| 高速ディレクトリ列挙 | `FindFirstFileExW` (`FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH`) | `src/file_ops.rs` | SMB 往復回数を最小化し属性・サイズ・更新日時を一括取得 |
-| ネットワークドライブ判定 | `GetDriveTypeW` (`DRIVE_REMOTE`) + UNC 判定 | `src/file_ops.rs` | ゴミ箱の無いネットワーク上の削除時に確認ダイアログを強制 |
-| エクスプローラー準拠起動 | `ShellExecuteW`（`lpDirectory` に親フォルダ指定） | `src/file_ops.rs` | `.ahk` / `.bat` / `.exe` 等の相対パス参照の正常動作を保証 |
-| ゴミ箱移動 | `SHFileOperationW` (`FO_DELETE`, `FOF_ALLOWUNDO`) | `src/file_ops.rs` | ローカル項目の安全なゴミ箱移動 |
+| 高速ディレクトリ列挙 | `FindFirstFileExW` (`FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH`) | `src/file_ops/listing.rs` | SMB 往復回数を最小化し属性・サイズ・更新日時を一括取得 |
+| ネットワークドライブ判定 | `GetDriveTypeW` (`DRIVE_REMOTE`) + UNC 判定 | `src/file_ops/paths.rs` | ゴミ箱の無いネットワーク上の削除時に確認ダイアログを強制 |
+| エクスプローラー準拠起動 | `ShellExecuteW`（`lpDirectory` に親フォルダ指定） | `src/file_ops/open.rs` | `.ahk` / `.bat` / `.exe` 等の相対パス参照の正常動作を保証 |
+| ゴミ箱移動 | `SHFileOperationW` (`FO_DELETE`, `FOF_ALLOWUNDO`) | `src/file_ops/delete.rs` | ローカル項目の安全なゴミ箱移動 |
 | ゴミ箱からの Undo 復元 | `$Recycle.Bin\<SID>\$I*` / `$R*` 直接解析（v1/v2・8.3短縮名対応） | `src/recycle_bin.rs` | `Ctrl+Z` による削除項目の元パス復元 |
+| 空き容量 | `GetDiskFreeSpaceExW` | `src/file_ops/paths.rs` | サイドバー表示とコピー前の容量チェック |
+| 260 文字超のパス | `\\?\` 接頭辞（`wide_path`） | `src/file_ops/paths.rs` | 深い階層の一覧・コピー |
+| プロセス間の「開く」依頼 | 名前付きイベント（`CreateEventW` / `SetEvent`）＋依頼ファイル | `src/instance.rs` | `search.exe` の結果を起動中の `filer.exe` で表示 |
 | `.lnk` フォルダ解決 | `IShellLinkW` / `IPersistFile` | `src/shortcut_lnk.rs` | ディレクトリを指す `.lnk` をカラムへ透過展開（後追い非同期） |
 | OS サムネイル取得 | `IShellItemImageFactory::GetImage` + `GetDIBits` | `src/preview.rs` | PDF / PowerPoint / 動画等のネイティブサムネイル表示 |
 | 外部 D&D・クリップボード | `IDataObject` (`CF_HDROP`, `Preferred DropEffect`) / `DoDragDrop` / `OleSetClipboard` | `src/drag_handler.rs` | エクスプローラー等との完全なコピペ・外部ドロップ相互運用 |
@@ -148,6 +151,14 @@ FilerApp
 - **安全性**: `.tmp` へ書き込んでから `rename` するアトミック保存。破損 JSON 読み込み時は `*.broken` へ退避して手掛かりを保持する。
 - **対象ファイル**: `session.json`（1 秒デバウンス自動保存）、`quick_access.json`、`file_theme.json`、`tools.json`、`chainflow.log`（パニック・操作エラー記録、1MB 超で `chainflow.log.old` へローテーション）。
 
+### 5.6 ファイル転送・取り消し (`src/file_ops/transfer.rs`, `src/undo.rs`)
+- **上書きの手順**: 同じフォルダの一時名へ書き込み → 既存項目をゴミ箱へ退避 → 一時名から正式名へ変更。どの段階で失敗・中断しても、元の項目は元の場所に残す。
+- **容量チェック**: 転送前に必要量をボリュームごとに合計し、不足時は転送を始めずに確認ダイアログを出す。同一ボリューム内の移動は対象外。
+- **転送の待ち行列**: 衝突の確認中に次の貼り付けが来ても、前の転送を捨てずに順番に処理する。
+- **途中までの結果**: 一部だけ成功した転送も、実際に作成・移動した分を取り消し対象として記録する。
+- **取り消し・やり直し**: 取り消しの実行結果から逆向きの記録を作り、`Ctrl+Y` に使う。失敗した分は履歴に戻し、続けて 2 回失敗したら外す。新しい操作をするとやり直しの履歴は消える。
+- **一括リネーム**: 全件を一時名へ変えてから新しい名前へ変えるため、名前の入れ替えもできる。途中で失敗したら全件を元に戻す。
+
 ---
 
 ## 6. モジュール構成一覧
@@ -155,14 +166,18 @@ FilerApp
 | モジュール | 主な責務 |
 | :--- | :--- |
 | `src/bin/filer.rs` / `src/bin/search.rs` | 各バイナリのエントリポイント（GUI サブシステム・アイコン・ダークバー） |
-| `src/app.rs` | `FilerApp` 状態管理、非同期メッセージ処理、操作ディスパッチ |
+| `src/app.rs` | `FilerApp` 状態管理、毎フレームの処理 |
+| `src/app/{messages,ops}.rs` | 非同期メッセージ処理 / 操作の登録・開始、転送の待ち行列、取り消し、容量確認 |
 | `src/applog.rs` | `chainflow.log` への記録（パニックフック・操作エラー・1MB ローテーション） |
 | `src/types.rs` | 共通データ型・非同期メッセージ（`AppMessage`）定義 |
 | `src/runtime.rs` | バックグラウンド実行器。ローカル用プール／ネットワーク用プール（切断中 NAS がローカル閲覧を止めない）／ユーザー操作の長時間処理用の専用スレッドに分け、ジョブのパニックを捕捉する |
 | `src/lane.rs` | `Tab` / `Lane` / `Column` / `Section`、自然順ソート、NFKC 絞り込み |
-| `src/file_ops.rs` | `FindFirstFileExW` 列挙、`ShellExecuteW` 起動、ネットワーク判定、進捗付きコピー/移動、ジャンクション対策 |
+| `src/file_ops/{listing,transfer,conflict,delete,edit,open,paths}.rs` | 列挙 / 進捗付きコピー・移動 / 衝突の事前確認 / 削除 / 新規作成・名前変更 / 起動 / パス判定・空き容量 |
+| `src/batch_rename.rs` | 一括リネームの規則・事前チェック・実行 |
+| `src/folder_size.rs` | フォルダサイズの計算（中断・途中経過つき） |
+| `src/instance.rs` | 起動中の `filer.exe` への「開く」依頼 |
 | `src/recycle_bin.rs` | `$Recycle.Bin` の `$I`/`$R` 解析とゴミ箱からの復元 |
-| `src/undo.rs` | Move / Rename / Copy / Trash の Undo スタック（最大 50 件） |
+| `src/undo.rs` | 取り消し・やり直しの履歴（最大 50 件）と実行 |
 | `src/dir_cache.rs` | LRU ディレクトリキャッシュ（最大 256 フォルダ） |
 | `src/dir_watcher.rs` | `notify` 非再帰監視、300ms デバウンス、失敗パス記憶 |
 | `src/preview.rs` | 非同期プレビューキャッシュ、Excel/CSV/ZIP/Word/画像/OS サムネイル生成 |
@@ -175,14 +190,14 @@ FilerApp
 | `src/tools.rs` | Search / PowerShell / `tools.json` 外部ツール起動 |
 | `src/win_chrome.rs` | DWM ダークバー、アイコン読込、`HWND` 抽出、実カーソル座標取得 |
 | `src/ui/lane_view/{mod,column,header,entry_row}.rs` | タブバー、レーン・カラム・セクションヘッダ、仮想スクロール行、リネーム、右クリック、D&D |
-| `src/ui/{sidebar,preview_panel,palette,dialogs,status_bar,minimap,theme}.rs` | サイドバー、プレビュー、パレット、各種確認／進捗ダイアログ、ステータスバー、ミニマップ、テーマ |
-| `src/search/{app,engine,types}.rs` | 並列スナップショット検索アプリ（高速走査・NFKC・AND/OR/NOT） |
+| `src/ui/{sidebar,preview_panel,palette,dialogs,batch_rename_dialog,status_bar,minimap,theme}.rs` | サイドバー、プレビュー、パレット、各種確認／進捗ダイアログ、一括リネーム、ステータスバー、ミニマップ、テーマ |
+| `src/search/{app,engine,types}.rs` | 並列スナップショット検索アプリ（高速走査・NFKC・AND/OR/NOT・種類の絞り込み・並べ替え） |
 
 ---
 
 ## 7. 品質保証・ビルド仕様
 
-- **テスト**: 100 テスト（通常実行 96 件パス＋環境依存統合テスト 4 件 `#[ignore]`）
+- **テスト**: 118 テスト（通常実行 114 件パス＋環境依存統合テスト 4 件 `#[ignore]`）
   - ファイル操作（上書きマージ・ジャンクションループ・読み取り専用削除・大文字小文字リネーム・中断）
   - ゴミ箱 `$I` v1/v2 解析・8.3 短縮名・ゴミ箱往復復元
   - ZIP タイムスタンプ保持・スマート展開・Zip Slip／予約名対策・暗号化 ZIP・部分展開クリーンアップ
