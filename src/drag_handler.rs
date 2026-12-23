@@ -1,6 +1,6 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -269,6 +269,33 @@ pub fn start_drag_out(paths: Vec<PathBuf>, allow_move: bool) {
         let mut _effect = DROPEFFECT::default();
         let _ = DoDragDrop(&data_object, &drop_source, allowed, &mut _effect);
     }
+
+    // DoDragDrop のモーダルループがマウスボタンを離した通知（WM_LBUTTONUP）を消費するため、
+    // egui はボタンが押されたまま・ドラッグ中のままだと思い込む。その状態では次のドラッグが始まらず、
+    // 一度クリックして「離した」イベントを送るまで復帰しない。次のフレームで離した扱いを補う。
+    PENDING_POINTER_RELEASE.store(true, Ordering::Relaxed);
+}
+
+/// `start_drag_out` の後、egui に「左ボタンを離した」イベントを補う必要があるか
+static PENDING_POINTER_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// OLE ドラッグ後に消えたボタン解放イベントを補う。`eframe::App::raw_input_hook` から呼ぶ。
+pub fn inject_pending_pointer_release(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    if !PENDING_POINTER_RELEASE.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let pos = ctx
+        .input(|i| i.pointer.latest_pos())
+        .unwrap_or(egui::Pos2::ZERO);
+    raw_input.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: ctx.input(|i| i.modifiers),
+    });
 }
 
 /// 指定したパス群をクリップボードにコピー（CF_HDROP）する

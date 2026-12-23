@@ -888,6 +888,10 @@ impl eframe::App for FilerApp {
         self.save_session_now();
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        drag_handler::inject_pending_pointer_release(ctx, raw_input);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         // ドライブの追加・取り外しを 1 秒ごとに確認する（GetLogicalDrives は I/O を伴わない軽い呼び出し）

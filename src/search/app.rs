@@ -369,6 +369,10 @@ impl SearchApp {
 }
 
 impl eframe::App for SearchApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        drag_handler::inject_pending_pointer_release(ctx, raw_input);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.handle_messages(ctx);
