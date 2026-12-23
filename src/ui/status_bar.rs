@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::app::FilerApp;
+use crate::folder_size::FolderSizeJob;
 use crate::types::ClipboardAction;
 use crate::ui::theme::format_size;
 
@@ -80,6 +81,21 @@ pub fn compute_status_summary(app: &FilerApp) -> StatusSummary {
     }
 }
 
+fn folder_size_text(job: &FolderSizeJob) -> String {
+    let s = &job.size;
+    let mut text = format!(
+        "📏 {}{} （ファイル {}・フォルダ {}）",
+        if job.done { "合計 " } else { "計算中... " },
+        format_size(s.bytes),
+        s.files,
+        s.dirs
+    );
+    if s.unreadable > 0 {
+        text.push_str(&format!(" ※{} 件は読めず未計上", s.unreadable));
+    }
+    text
+}
+
 pub fn show_status_bar(app: &FilerApp, root: &mut egui::Ui) {
     let summary = compute_status_summary(app);
     let bucket_count = app
@@ -111,12 +127,32 @@ pub fn show_status_bar(app: &FilerApp, root: &mut egui::Ui) {
                     );
                 }
 
+                if let Some(job) = &app.folder_size {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(folder_size_text(job))
+                            .small()
+                            .color(egui::Color32::LIGHT_BLUE),
+                    );
+                }
+
                 if !summary.current_path.is_empty() {
                     ui.separator();
                     ui.label(egui::RichText::new(&summary.current_path).small().weak());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.undo_stack.redo_len() > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "↪ Ctrl+Y ({})",
+                                app.undo_stack.redo_len()
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        ui.separator();
+                    }
                     if !app.undo_stack.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("↩ Ctrl+Z ({})", app.undo_stack.len()))

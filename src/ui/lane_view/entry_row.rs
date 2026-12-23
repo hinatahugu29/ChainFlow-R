@@ -26,6 +26,9 @@ pub struct EntryRowContext<'a> {
 
 pub struct EntryRowState<'a> {
     pub renaming_path: &'a mut Option<(PathBuf, String, bool)>,
+    pub rename_unseen_frames: &'a mut u8,
+    /// 「名前変更」が選ばれた（選択件数に応じて、その場の編集か一括変更になる）
+    pub rename_selected: &'a mut Option<(usize, usize)>,
     pub dragging_paths: &'a mut Option<Vec<PathBuf>>,
     pub fav_drag_idx: Option<usize>,
     pub active_lane_idx: &'a mut Option<usize>,
@@ -221,6 +224,7 @@ fn show_inline_rename(
     if let Some((p, input, needs_focus)) = state.renaming_path.as_mut() {
         if p == &entry.path {
             is_renaming = true;
+            *state.rename_unseen_frames = 0;
             let rename_id =
                 ui.make_persistent_id(("inline_rename", rctx.lane_id, rctx.col_idx, &entry.path));
             let edit_resp = ui.add(
@@ -411,6 +415,12 @@ fn show_entry_context_menu(
             ui.close();
         }
 
+        // 計算結果は選択中の項目としてステータスバーに出すので、選択済みの時だけ示す
+        if is_selected && ui.button("📏 サイズを計算").clicked() {
+            state.actions.deferred_file_op = Some(FileOpAction::MeasureSize(target_paths.clone()));
+            ui.close();
+        }
+
         ui.separator();
 
         if ui.button("✂ 切り取り (Ctrl+X)").clicked() {
@@ -450,8 +460,18 @@ fn show_entry_context_menu(
 
         ui.separator();
 
-        if ui.button("✏ 名前変更 (F2)").clicked() {
-            *state.renaming_path = Some((entry.path.clone(), entry.name.clone(), true));
+        let rename_label = if target_paths.len() > 1 {
+            format!("✏ 選択した {} 件の名前を一括変更 (F2)", target_paths.len())
+        } else {
+            "✏ 名前変更 (F2)".to_string()
+        };
+        if ui.button(rename_label).clicked() {
+            if target_paths.len() > 1 {
+                *state.rename_selected = Some((rctx.lane_idx, rctx.col_idx));
+            } else {
+                *state.rename_unseen_frames = 0;
+                *state.renaming_path = Some((entry.path.clone(), entry.name.clone(), true));
+            }
             ui.close();
         }
         if ui.button("🗑 ゴミ箱へ移動 (Del)").clicked() {

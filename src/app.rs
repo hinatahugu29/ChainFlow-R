@@ -2,29 +2,29 @@ use crate::runtime::Runtime;
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::archive;
 use crate::dir_cache::DirCache;
 use crate::dir_watcher::DirWatcher;
 use crate::drag_handler;
-use crate::file_ops;
+use crate::file_ops::{self, DiskSpace};
+use crate::folder_size::FolderSizeJob;
 use crate::lane::{Column, Lane, Section, Tab};
-use crate::pdf_convert;
 use crate::preview::PreviewCache;
 use crate::session;
 use crate::shortcuts::{apply_column_resize, handle_global_shortcuts, FrameActions};
 use crate::tools::{self, ExternalTool};
 use crate::types::{
-    ActiveFileOp, AppMessage, Clipboard, ClipboardAction, ConflictPrompt, ConflictResolution,
-    FileOpAction, FileTheme, PaletteMode, PendingTransfer, PermanentDeletePrompt,
-    PreparedTransferItem, QuickAccessConfig, QuickAccessItem, TabSession,
+    ActiveFileOp, AppMessage, Clipboard, FileTheme, LowSpacePrompt, PaletteMode, PendingTransfer,
+    PermanentDeletePrompt, QuickAccessConfig, QuickAccessItem, TabSession,
 };
 use crate::ui;
-use crate::undo::{self, UndoStack};
+use crate::ui::batch_rename_dialog::BatchRenameDialog;
+use crate::undo::{self, UndoDirection, UndoStack};
+
+mod messages;
+mod ops;
 
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// 「中断して終了」後、各操作の後片付けを待つ最長時間
@@ -71,7 +71,7 @@ pub struct FilerApp {
     pub clipboard: Option<Clipboard>,
     /// 切り取り→貼り付けの移動が成功したら OS のクリップボードを空にするための追跡
     /// （失敗・キャンセル時は切り取り状態を残し、貼り付けし直せるようにする）
-    pending_cut_clear: Option<PendingCutClear>,
+    pending_cut_clears: Vec<ops::PendingCutClear>,
     /// 内部クリップボードを記録した時点の OS クリップボード番号（変わったら他アプリでコピーされた）
     clipboard_seq: u32,
     /// 裏で解決中のネットワーク上のショートカット（解決後にフォルダとして開き直す）
@@ -80,10 +80,29 @@ pub struct FilerApp {
     pub ctrl_v_was_down: bool,
     /// `(対象パス, 編集文字列, 初回フォーカス要求フラグ)`
     pub renaming_path: Option<(PathBuf, String, bool)>,
+    /// リネーム中の行が描画されなかったフレーム数（画面外へ消えたまま入力待ちで固まらないように）
+    pub rename_unseen_frames: u8,
+    pub batch_rename: Option<BatchRenameDialog>,
     pub last_errors: Vec<String>,
+    /// エラー表示で全件の一覧を開いているか
+    pub errors_expanded: bool,
+    pub folder_size: Option<FolderSizeJob>,
+    /// ドライブごとの空き容量（裏で定期的に調べた値）
+    pub drive_space: HashMap<PathBuf, DiskSpace>,
+    pending_drive_space: HashSet<PathBuf>,
+    last_drive_space_check: Option<Instant>,
+    /// 一覧の読み込みが終わったら選択する項目 `(レーン ID, パス)`
+    pending_reveal: Option<(usize, PathBuf)>,
     pub pending_transfer: Option<PendingTransfer>,
+    /// 衝突の確認中に準備が済んだ、次以降の転送
+    queued_transfers: VecDeque<PendingTransfer>,
+    /// 空き容量が足りず、続けるかどうかの確認を待っている転送
+    pub low_space_prompts: VecDeque<LowSpacePrompt>,
     pub confirm_permanent_delete: Option<PermanentDeletePrompt>,
     pub undo_stack: UndoStack,
+    /// 実行中の取り消し／やり直し（順番が前後しないよう 1 件ずつ実行する）
+    running_undo: Option<undo::Running>,
+    queued_undos: VecDeque<UndoDirection>,
     pub active_file_ops: Vec<ActiveFileOp>,
     pub next_op_id: u64,
     pub confirm_close_during_op: bool,
@@ -181,15 +200,27 @@ impl FilerApp {
             fav_drop_target_idx: None,
             sidebar_drop_hover: false,
             clipboard: None,
-            pending_cut_clear: None,
+            pending_cut_clears: Vec::new(),
             clipboard_seq: 0,
             pending_lnk_open: None,
             ctrl_v_was_down: false,
             renaming_path: None,
+            rename_unseen_frames: 0,
+            batch_rename: None,
             last_errors: Vec::new(),
+            errors_expanded: false,
+            folder_size: None,
+            drive_space: HashMap::new(),
+            pending_drive_space: HashSet::new(),
+            last_drive_space_check: None,
+            pending_reveal: None,
             pending_transfer: None,
+            queued_transfers: VecDeque::new(),
+            low_space_prompts: VecDeque::new(),
             confirm_permanent_delete: None,
             undo_stack: UndoStack::default(),
+            running_undo: None,
+            queued_undos: VecDeque::new(),
             active_file_ops: Vec::new(),
             next_op_id: 1,
             confirm_close_during_op: false,
@@ -216,19 +247,27 @@ impl FilerApp {
         };
 
         app.reload_all_sections();
-        if let Some(arg_path) = initial_path {
-            let target_dir = if arg_path.is_file() {
-                arg_path.parent().map(Path::to_path_buf)
-            } else if arg_path.is_dir() {
-                Some(arg_path)
-            } else {
-                None
-            };
-            if let Some(dir) = target_dir {
-                app.add_tab(dir);
-            }
+        if let Some(path) = initial_path.filter(|p| p.exists()) {
+            app.open_location(path);
         }
+        let tx = app.tx.clone();
+        let egui_ctx = cc.egui_ctx.clone();
+        crate::instance::listen(app.window_hwnd, move |path| {
+            let _ = tx.send(AppMessage::OpenRequested { path });
+            egui_ctx.request_repaint();
+        });
         app
+    }
+
+    /// フォルダなら新しいタブで開き、ファイルなら親フォルダを開いてそのファイルを選択する
+    fn open_location(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            self.add_tab(path);
+        } else if let Some(dir) = path.parent().map(Path::to_path_buf) {
+            self.add_tab(dir);
+            let lane_id = self.tabs[self.active_tab_idx].lanes[0].id;
+            self.pending_reveal = Some((lane_id, path));
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
@@ -288,35 +327,36 @@ impl FilerApp {
                 std::sync::Arc::make_mut(&mut cached)
                     .retain(|e| !self.hidden_deleted_paths.contains(&e.path));
             }
-            for tab in &mut self.tabs {
-                if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
-                    for col in &mut lane.columns {
-                        if let Some(sec) = col.sections.iter_mut().find(|s| s.path == path) {
-                            sec.set_entries(cached);
-                            break;
-                        }
-                    }
-                    break;
-                }
+            if let Some(sec) = self.section_mut(lane_id, &path) {
+                sec.set_entries(cached);
             }
         }
         file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lane_id, path);
     }
 
     pub fn reload_all_sections(&mut self) {
-        let mut loads = Vec::new();
-        for tab in &self.tabs {
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        loads.push((lane.id, sec.path.clone()));
-                    }
-                }
-            }
+        for (lane_id, path) in open_sections(&self.tabs) {
+            self.load_directory_for_section(lane_id, path);
         }
-        for (lid, p) in loads {
-            self.load_directory_for_section(lid, p);
-        }
+    }
+
+    /// 開いている一覧のうち、指定レーンに表示されている `path` を返す
+    fn section_mut(&mut self, lane_id: usize, path: &Path) -> Option<&mut Section> {
+        self.tabs
+            .iter_mut()
+            .flat_map(|t| &mut t.lanes)
+            .find(|l| l.id == lane_id)?
+            .columns
+            .iter_mut()
+            .flat_map(|c| &mut c.sections)
+            .find(|s| s.path == path)
+    }
+
+    fn active_tab_sections(&self) -> Vec<(usize, PathBuf)> {
+        self.tabs
+            .get(self.active_tab_idx)
+            .map(|tab| open_sections(std::slice::from_ref(tab)))
+            .unwrap_or_default()
     }
 
     /// UI 描画中に同期 `is_dir()`（特にオフライン SMB での長時間フリーズ）が走らないよう、
@@ -354,54 +394,34 @@ impl FilerApp {
 
     /// 指定レーン内のセクションをキャッシュ破棄して再読み込みする
     pub fn refresh_lane(&mut self, lane_idx: usize) {
-        let mut loads = Vec::new();
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get(lane_idx) {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        loads.push((lane.id, sec.path.clone()));
-                    }
-                }
-            }
-        }
-        for (_, p) in &loads {
-            self.dir_cache.invalidate(p);
+        let Some(lane) = self
+            .tabs
+            .get(self.active_tab_idx)
+            .and_then(|t| t.lanes.get(lane_idx))
+        else {
+            return;
+        };
+        for (lane_id, path) in lane_sections(lane) {
+            self.dir_cache.invalidate(&path);
             self.hidden_deleted_paths
-                .retain(|hp| hp.parent() != Some(p.as_path()));
-        }
-        for (lid, p) in loads {
-            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lid, p);
+                .retain(|hp| hp.parent() != Some(path.as_path()));
+            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lane_id, path);
         }
     }
 
     /// アクティブタブで開いている全セクションを裏で静かに再取得する（フォーカス復帰時用）
     fn refresh_active_tab_silently(&mut self) {
-        let mut loads = Vec::new();
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        loads.push((lane.id, sec.path.clone()));
-                    }
-                }
-            }
-        }
-        for (lid, p) in loads {
-            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lid, p);
+        for (lane_id, path) in self.active_tab_sections() {
+            file_ops::spawn_load_directory(&self.rt, self.tx.clone(), lane_id, path);
         }
     }
 
     fn poll_filesystem_watcher(&mut self, ctx: &egui::Context, is_focused: bool) {
-        let mut open_dirs = HashSet::new();
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        open_dirs.insert(sec.path.clone());
-                    }
-                }
-            }
-        }
+        let open_dirs: HashSet<PathBuf> = self
+            .active_tab_sections()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
 
         if is_focused {
             self.dir_watcher.sync_watched_dirs(&open_dirs);
@@ -411,7 +431,7 @@ impl FilerApp {
             // エクスプローラー等から親フォルダをリネーム・移動できなくなるため。
             // 代わりにハンドルを保持しない定期再読み込みで表示を追従させる。
             self.dir_watcher.sync_watched_dirs(&HashSet::new());
-            self.poll_while_unfocused(ctx, &open_dirs);
+            self.poll_while_unfocused(ctx);
         }
 
         let (changed_dirs, has_pending) = self.dir_watcher.poll_changed_dirs();
@@ -428,7 +448,7 @@ impl FilerApp {
 
     /// 非アクティブ中の代替更新：ローカルは 2 秒、ネットワークは 10 秒ごとに裏で再列挙する
     /// （内容が変わった時だけ表示が更新される）
-    fn poll_while_unfocused(&mut self, ctx: &egui::Context, open_dirs: &HashSet<PathBuf>) {
+    fn poll_while_unfocused(&mut self, ctx: &egui::Context) {
         const LOCAL_INTERVAL: Duration = Duration::from_secs(2);
         const NETWORK_EVERY: u32 = 5;
 
@@ -449,30 +469,10 @@ impl FilerApp {
         self.unfocused_poll_count = self.unfocused_poll_count.wrapping_add(1);
         let include_network = self.unfocused_poll_count.is_multiple_of(NETWORK_EVERY);
 
-        let mut loads = Vec::new();
-        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        if open_dirs.contains(&sec.path)
-                            && (include_network || !file_ops::is_network_path(&sec.path))
-                        {
-                            loads.push((lane.id, sec.path.clone()));
-                        }
-                    }
-                }
+        for (lane_id, path) in self.active_tab_sections() {
+            if include_network || !file_ops::is_network_path(&path) {
+                file_ops::spawn_poll_directory(&self.rt, self.tx.clone(), lane_id, path);
             }
-        }
-        for (lid, p) in loads {
-            file_ops::spawn_poll_directory(&self.rt, self.tx.clone(), lid, p);
-        }
-    }
-
-    pub fn trigger_undo(&mut self) {
-        if let Some(record) = self.undo_stack.pop() {
-            undo::spawn_undo(&self.rt, self.tx.clone(), record);
-            // 結果は完了通知（UndoCompleted）を受けてから表示する
-            self.show_toast("↩ 取り消し中...");
         }
     }
 
@@ -482,29 +482,24 @@ impl FilerApp {
             return;
         }
         let affected_set: HashSet<&Path> = affected_dirs.iter().map(PathBuf::as_path).collect();
-        let mut loads = Vec::new();
-        for tab in &self.tabs {
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        if affected_set.contains(sec.path.as_path()) {
-                            loads.push((lane.id, sec.path.clone()));
-                        }
-                    }
-                }
+        for (lane_id, path) in open_sections(&self.tabs) {
+            if affected_set.contains(path.as_path()) {
+                self.load_directory_for_section(lane_id, path);
             }
         }
-        for (lid, p) in loads {
-            self.load_directory_for_section(lid, p);
-        }
+    }
+
+    /// タブを切り替えた時などに、前のタブで操作していたペインの記憶を捨てる
+    fn forget_active_pane(&mut self) {
+        self.active_lane_idx = None;
+        self.active_col_idx = None;
+        self.mark_session_dirty();
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() && idx != self.active_tab_idx {
             self.active_tab_idx = idx;
-            self.active_lane_idx = None;
-            self.active_col_idx = None;
-            self.mark_session_dirty();
+            self.forget_active_pane();
         }
     }
 
@@ -519,10 +514,8 @@ impl FilerApp {
         self.tabs.push(new_tab);
         self.load_directory_for_section(lid, path);
         self.active_tab_idx = self.tabs.len() - 1;
-        self.active_lane_idx = None;
-        self.active_col_idx = None;
         self.tabs[self.active_tab_idx].update_name();
-        self.mark_session_dirty();
+        self.forget_active_pane();
     }
 
     pub fn close_active_tab(&mut self) {
@@ -541,9 +534,7 @@ impl FilerApp {
             } else if idx < self.active_tab_idx {
                 self.active_tab_idx = self.active_tab_idx.saturating_sub(1);
             }
-            self.active_lane_idx = None;
-            self.active_col_idx = None;
-            self.mark_session_dirty();
+            self.forget_active_pane();
         }
     }
 
@@ -552,23 +543,14 @@ impl FilerApp {
             return;
         };
         if let Some(tab) = session::restore_single_tab(ts, &mut self.next_lane_id) {
-            let mut loads = Vec::new();
-            for lane in &tab.lanes {
-                for col in &lane.columns {
-                    for sec in &col.sections {
-                        loads.push((lane.id, sec.path.clone()));
-                    }
-                }
-            }
+            let loads = open_sections(std::slice::from_ref(&tab));
             let name = tab.name.clone();
             self.tabs.push(tab);
             self.active_tab_idx = self.tabs.len() - 1;
-            self.active_lane_idx = None;
-            self.active_col_idx = None;
+            self.forget_active_pane();
             for (lid, p) in loads {
                 self.load_directory_for_section(lid, p);
             }
-            self.mark_session_dirty();
             self.show_toast(format!("タブ「{}」を復元しました", name));
         }
     }
@@ -576,9 +558,7 @@ impl FilerApp {
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
             self.active_tab_idx = (self.active_tab_idx + 1) % self.tabs.len();
-            self.active_lane_idx = None;
-            self.active_col_idx = None;
-            self.mark_session_dirty();
+            self.forget_active_pane();
         }
     }
 
@@ -589,9 +569,7 @@ impl FilerApp {
             } else {
                 self.active_tab_idx -= 1;
             }
-            self.active_lane_idx = None;
-            self.active_col_idx = None;
-            self.mark_session_dirty();
+            self.forget_active_pane();
         }
     }
 
@@ -635,41 +613,30 @@ impl FilerApp {
     }
 
     pub fn lane_go_back(&mut self, lane_idx: usize) {
-        let mut target = None;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get_mut(lane_idx) {
-                if let Some(prev) = lane.go_back() {
-                    target = Some((lane.id, prev));
-                    tab.last_active_lane_idx = lane_idx;
-                }
-            }
-            tab.update_name();
-        }
-        if let Some((lid, p)) = target {
-            self.active_lane_idx = Some(lane_idx);
-            self.active_col_idx = Some(0);
-            self.load_directory_for_section(lid, p);
-            self.mark_session_dirty();
-        }
+        self.lane_step_history(lane_idx, Lane::go_back);
     }
 
     pub fn lane_go_forward(&mut self, lane_idx: usize) {
-        let mut target = None;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
-            if let Some(lane) = tab.lanes.get_mut(lane_idx) {
-                if let Some(next) = lane.go_forward() {
-                    target = Some((lane.id, next));
-                    tab.last_active_lane_idx = lane_idx;
-                }
-            }
-            tab.update_name();
-        }
-        if let Some((lid, p)) = target {
-            self.active_lane_idx = Some(lane_idx);
-            self.active_col_idx = Some(0);
-            self.load_directory_for_section(lid, p);
-            self.mark_session_dirty();
-        }
+        self.lane_step_history(lane_idx, Lane::go_forward);
+    }
+
+    fn lane_step_history(&mut self, lane_idx: usize, step: fn(&mut Lane) -> Option<PathBuf>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
+            return;
+        };
+        let Some(lane) = tab.lanes.get_mut(lane_idx) else {
+            return;
+        };
+        let lane_id = lane.id;
+        let Some(path) = step(lane) else {
+            return;
+        };
+        tab.last_active_lane_idx = lane_idx;
+        tab.update_name();
+        self.active_lane_idx = Some(lane_idx);
+        self.active_col_idx = Some(0);
+        self.load_directory_for_section(lane_id, path);
+        self.mark_session_dirty();
     }
 
     pub fn select_entries(
@@ -882,597 +849,32 @@ impl FilerApp {
         }
     }
 
-    fn process_messages(&mut self, ctx: &egui::Context) {
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                AppMessage::DirectoryLoaded {
-                    lane_id,
-                    path,
-                    mut entries,
-                    error,
-                    keep_lnk_targets,
-                } => {
-                    if keep_lnk_targets {
-                        if let Some(prev) = self.dir_cache.get(&path) {
-                            let known: HashMap<&Path, &PathBuf> = prev
-                                .iter()
-                                .filter_map(|e| {
-                                    e.resolved_dir_target
-                                        .as_ref()
-                                        .map(|t| (e.path.as_path(), t))
-                                })
-                                .collect();
-                            if !known.is_empty() {
-                                for e in &mut entries {
-                                    if e.resolved_dir_target.is_none() {
-                                        if let Some(t) = known.get(e.path.as_path()) {
-                                            e.resolved_dir_target = Some((*t).clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err) = error {
-                        // 読めなかった時はキャッシュを汚さず、表示中の一覧（あれば）を残したままエラーを示す
-                        self.dir_cache.invalidate(&path);
-                        for tab in &mut self.tabs {
-                            if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
-                                for col in &mut lane.columns {
-                                    if let Some(sec) =
-                                        col.sections.iter_mut().find(|s| s.path == path)
-                                    {
-                                        sec.set_load_error(err);
-                                        break;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        ctx.request_repaint();
-                        continue;
-                    }
-                    // バックグラウンド列挙に現れた項目は、ローカルであれば実在確定として伏せ札を解除する
-                    if !self.hidden_deleted_paths.is_empty() {
-                        if !file_ops::is_network_path(&path) {
-                            for e in &entries {
-                                self.hidden_deleted_paths.remove(&e.path);
-                            }
-                        } else {
-                            entries.retain(|e| !self.hidden_deleted_paths.contains(&e.path));
-                        }
-                    }
-                    let entries: crate::types::EntryList = std::sync::Arc::new(entries);
-                    self.dir_cache.insert(path.clone(), entries.clone());
-                    for tab in &mut self.tabs {
-                        if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
-                            for col in &mut lane.columns {
-                                if let Some(sec) = col.sections.iter_mut().find(|s| s.path == path)
-                                {
-                                    if sec.is_loading
-                                        || sec.load_error.is_some()
-                                        || sec.entries != entries
-                                    {
-                                        sec.set_entries(entries);
-                                    }
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-                AppMessage::LnkTargetsResolved {
-                    lane_id,
-                    dir_path,
-                    resolved,
-                } => {
-                    self.dir_cache
-                        .apply_resolved_lnk_targets(&dir_path, &resolved);
-                    for tab in &mut self.tabs {
-                        if let Some(lane) = tab.lanes.iter_mut().find(|l| l.id == lane_id) {
-                            for col in &mut lane.columns {
-                                if let Some(sec) =
-                                    col.sections.iter_mut().find(|s| s.path == dir_path)
-                                {
-                                    sec.apply_resolved_lnk_targets(&resolved);
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    // 解決待ちだったショートカットがまだ単独選択されていれば、フォルダとして開き直す
-                    if let Some((t, l, c, lnk)) = self.pending_lnk_open.take() {
-                        let still_selected = self
-                            .tabs
-                            .get(t)
-                            .and_then(|tab| tab.lanes.get(l))
-                            .and_then(|lane| lane.selected_paths.get(c))
-                            .is_some_and(|sel| sel.len() == 1 && sel.contains(&lnk));
-                        if resolved.iter().any(|(p, _)| p == &lnk) {
-                            if still_selected {
-                                self.select_entries(t, l, c, vec![lnk], false, false);
-                            }
-                        } else {
-                            self.pending_lnk_open = Some((t, l, c, lnk));
-                        }
-                    }
-                }
-                AppMessage::UndoCompleted { ok } => {
-                    if ok {
-                        self.show_toast("↩ 直前の操作を取り消しました");
-                    } else {
-                        self.show_toast("⚠ 取り消しに失敗した項目があります（詳細はエラー表示）");
-                    }
-                }
-                AppMessage::PathKindResolved { path, is_dir } => {
-                    self.pending_path_kind_checks.remove(&path);
-                    self.path_is_dir_cache.insert(path, is_dir);
-                }
-                AppMessage::TransferPrepared {
-                    request_id,
-                    items,
-                    dest_dir,
-                    action,
-                } => {
-                    if items.is_empty() {
-                        self.forget_cut_clear_for_request(request_id);
-                    } else {
-                        self.pending_transfer = Some(PendingTransfer {
-                            request_id,
-                            remaining: VecDeque::from(items),
-                            dest_dir,
-                            action,
-                            apply_all: None,
-                            planned_pairs: Vec::new(),
-                            active_conflict: None,
-                        });
-                        self.advance_pending_transfer();
-                    }
-                }
-                AppMessage::FileOperationProgress {
-                    op_id,
-                    completed,
-                    total,
-                    current_item,
-                } => {
-                    if let Some(op) = self.active_file_ops.iter_mut().find(|o| o.id == op_id) {
-                        op.completed = completed;
-                        op.total = total;
-                        op.current_item = current_item;
-                    }
-                }
-                AppMessage::FileOperationFinished {
-                    op_id,
-                    affected_dirs,
-                    removed_paths,
-                    restored_paths,
-                    errors,
-                    undo_record,
-                } => {
-                    if let Some(finished_id) = op_id {
-                        self.active_file_ops.retain(|o| o.id != finished_id);
-                        self.finish_cut_clear(finished_id, errors.is_empty());
-                    }
-                    // 作り直し・Undo復元されたパスの伏せ札を解除
-                    for p in &restored_paths {
-                        self.hidden_deleted_paths.remove(p);
-                    }
-                    // 移動元・削除対象を全タブ・全レーンから即座に伏せる（SMB ゴースト対策）
-                    if !removed_paths.is_empty() {
-                        let removed_set: HashSet<PathBuf> = removed_paths.into_iter().collect();
-                        self.dir_cache.remove_paths(&removed_set);
-                        for p in &removed_set {
-                            self.hidden_deleted_paths.insert(p.clone());
-                        }
-                        for tab in &mut self.tabs {
-                            for lane in &mut tab.lanes {
-                                for col in &mut lane.columns {
-                                    for sec in &mut col.sections {
-                                        sec.remove_paths(&removed_set);
-                                    }
-                                }
-                                for sel in &mut lane.selected_paths {
-                                    sel.retain(|p| !removed_set.contains(p));
-                                }
-                            }
-                        }
-                    }
-                    if !errors.is_empty() {
-                        for e in &errors {
-                            crate::applog::write("OPERROR", e);
-                        }
-                        self.last_errors = errors;
-                    }
-                    if let Some(rec) = undo_record {
-                        self.undo_stack.push(rec);
-                    }
-                    for dir in &affected_dirs {
-                        self.dir_cache.invalidate(dir);
-                    }
-                    self.preview_cache.invalidate();
-                    self.reload_affected_sections(&affected_dirs);
-                }
-            }
-            ctx.request_repaint();
-        }
-    }
-
     pub fn has_modal_dialog(&self) -> bool {
         self.pending_transfer
             .as_ref()
             .is_some_and(|p| p.active_conflict.is_some())
+            || self.batch_rename.is_some()
+            || !self.low_space_prompts.is_empty()
             || self.confirm_permanent_delete.is_some()
             || self.confirm_close_during_op
             || self.closing_after_cancel.is_some()
     }
-
-    pub fn execute_permanent_delete(&mut self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            file_ops::spawn_permanent_delete(&self.rt, self.tx.clone(), paths);
-        }
-    }
-
-    pub fn start_transfer(
-        &mut self,
-        paths: Vec<PathBuf>,
-        dest_dir: PathBuf,
-        action: ClipboardAction,
-    ) {
-        self.start_transfer_inner(paths, dest_dir, action, false);
-    }
-
-    /// 切り取り貼り付けの準備が空振り（移動対象なし）・キャンセルされた時は、切り取り状態を残す
-    fn forget_cut_clear_for_request(&mut self, request_id: u64) {
-        if self
-            .pending_cut_clear
-            .as_ref()
-            .is_some_and(|c| c.request_id == request_id)
-        {
-            self.pending_cut_clear = None;
-        }
-    }
-
-    /// 切り取り貼り付けの移動が終わった：エラーなく完了した時だけ OS のクリップボードを空にする。
-    /// 途中で他アプリが別の物をコピーしていたら、そちらは消さない。
-    fn finish_cut_clear(&mut self, op_id: u64, succeeded: bool) {
-        let Some(cut) = self.pending_cut_clear.as_ref() else {
-            return;
-        };
-        if cut.op_id != Some(op_id) {
-            return;
-        }
-        let seq = cut.clipboard_seq;
-        self.pending_cut_clear = None;
-        if succeeded && drag_handler::clipboard_sequence() == seq {
-            self.clipboard = None;
-            drag_handler::clear_clipboard();
-        }
-    }
-
-    /// `duplicate_in_place`: 同じフォルダへのコピー時に別名で複製するか（貼り付け時のみ true。
-    /// ドラッグで誤って同じフォルダへ落とした時に複製が増えないようにする）
-    fn start_transfer_inner(
-        &mut self,
-        paths: Vec<PathBuf>,
-        dest_dir: PathBuf,
-        action: ClipboardAction,
-        duplicate_in_place: bool,
-    ) -> u64 {
-        if paths.is_empty() {
-            return 0;
-        }
-        let request_id = self.next_op_id;
-        self.next_op_id += 1;
-        // 大量ファイル・SMB 上でも UI スレッドを止めないよう、事前衝突チェックをバックグラウンドで実行する
-        file_ops::spawn_prepare_transfer(
-            &self.rt,
-            self.tx.clone(),
-            request_id,
-            paths,
-            dest_dir,
-            action,
-            duplicate_in_place,
-        );
-        request_id
-    }
-
-    pub fn resolve_active_conflict(&mut self, resolution: ConflictResolution, apply_all: bool) {
-        let Some(pending) = self.pending_transfer.as_mut() else {
-            return;
-        };
-        if resolution == ConflictResolution::CancelAll {
-            let request_id = pending.request_id;
-            self.pending_transfer = None;
-            self.forget_cut_clear_for_request(request_id);
-            return;
-        }
-        if apply_all {
-            pending.apply_all = Some(resolution);
-        }
-        if let Some(conflict) = pending.active_conflict.take() {
-            if let Some(target) = file_ops::resolve_prepared_conflict(
-                &conflict.src,
-                &conflict.dst,
-                &conflict.rename_target,
-                resolution,
-            ) {
-                pending.planned_pairs.push((conflict.src.path, target));
-            }
-        }
-        self.advance_pending_transfer();
-    }
-
-    fn advance_pending_transfer(&mut self) {
-        let mut finished: Option<(PlannedPairs, ClipboardAction, u64)> = None;
-
-        if let Some(pending) = self.pending_transfer.as_mut() {
-            while let Some(item) = pending.remaining.pop_front() {
-                match item {
-                    PreparedTransferItem::Ready { src, target } => {
-                        pending.planned_pairs.push((src, target));
-                    }
-                    PreparedTransferItem::Conflict {
-                        src,
-                        dst,
-                        rename_target,
-                    } => {
-                        if let Some(res) = pending.apply_all {
-                            if let Some(target) =
-                                file_ops::resolve_prepared_conflict(&src, &dst, &rename_target, res)
-                            {
-                                pending.planned_pairs.push((src.path, target));
-                            }
-                        } else {
-                            pending.active_conflict = Some(ConflictPrompt {
-                                src,
-                                dst,
-                                rename_target,
-                                apply_to_all: false,
-                            });
-                            return;
-                        }
-                    }
-                }
-            }
-            finished = Some((
-                std::mem::take(&mut pending.planned_pairs),
-                pending.action,
-                pending.request_id,
-            ));
-        }
-
-        if let Some((pairs, action, request_id)) = finished {
-            self.pending_transfer = None;
-            if pairs.is_empty() {
-                self.forget_cut_clear_for_request(request_id);
-            } else {
-                let op_id = self.next_op_id;
-                self.next_op_id += 1;
-                if let Some(cut) = self
-                    .pending_cut_clear
-                    .as_mut()
-                    .filter(|c| c.request_id == request_id)
-                {
-                    cut.op_id = Some(op_id);
-                }
-                let cancel_flag = Arc::new(AtomicBool::new(false));
-                let label = match action {
-                    ClipboardAction::Copy => "コピー中...",
-                    ClipboardAction::Move => "移動中...",
-                }
-                .to_string();
-                let total = pairs.len();
-                self.active_file_ops.push(ActiveFileOp {
-                    id: op_id,
-                    label,
-                    completed: 0,
-                    total,
-                    current_item: "準備中...".to_string(),
-                    cancel_flag: cancel_flag.clone(),
-                });
-                file_ops::spawn_planned_transfer(
-                    &self.rt,
-                    self.tx.clone(),
-                    op_id,
-                    cancel_flag,
-                    pairs,
-                    action,
-                );
-            }
-        }
-    }
-
-    fn execute_file_op(&mut self, op: FileOpAction) {
-        match op {
-            FileOpAction::Copy(paths) => {
-                let count = paths.len();
-                drag_handler::copy_to_clipboard(paths.clone());
-                self.clipboard_seq = drag_handler::clipboard_sequence();
-                self.clipboard = Some(Clipboard {
-                    paths,
-                    action: ClipboardAction::Copy,
-                });
-                self.show_toast(format!("📋 {} 件をコピーしました", count));
-            }
-            FileOpAction::Cut(paths) => {
-                let count = paths.len();
-                // エクスプローラーへ貼り付けた時も「移動」になるよう OS のクリップボードにも載せる
-                drag_handler::set_clipboard_files(paths.clone(), true);
-                self.clipboard_seq = drag_handler::clipboard_sequence();
-                self.clipboard = Some(Clipboard {
-                    paths,
-                    action: ClipboardAction::Move,
-                });
-                self.show_toast(format!("✂ {} 件を切り取りました", count));
-            }
-            FileOpAction::Paste(dest) => {
-                // OS のクリップボードを正とする（エクスプローラー等でコピー／切り取りしたファイルも貼り付けられる）。
-                // 開けなかった時だけ内部の記録にフォールバックする。
-                let source = match drag_handler::read_clipboard_files() {
-                    Ok(Some((paths, is_cut))) => {
-                        let action = if is_cut {
-                            ClipboardAction::Move
-                        } else {
-                            ClipboardAction::Copy
-                        };
-                        Some((paths, action))
-                    }
-                    Ok(None) => {
-                        // テキスト等に置き換わっている：古い内部クリップボードを誤って貼り付けない
-                        self.clipboard = None;
-                        None
-                    }
-                    Err(()) => self
-                        .clipboard
-                        .as_ref()
-                        .map(|cb| (cb.paths.clone(), cb.action)),
-                };
-                if let Some((paths, action)) = source {
-                    let request_id = self.start_transfer_inner(paths, dest, action, true);
-                    if action == ClipboardAction::Move && request_id != 0 {
-                        // クリップボードは移動が成功してから空にする（衝突ダイアログでのキャンセルや
-                        // 失敗時に切り取り状態が消えて、貼り付けし直せなくなるのを防ぐ）
-                        self.pending_cut_clear = Some(PendingCutClear {
-                            request_id,
-                            op_id: None,
-                            clipboard_seq: drag_handler::clipboard_sequence(),
-                        });
-                    }
-                }
-            }
-            FileOpAction::Rename(path, name) => {
-                file_ops::spawn_rename(&self.rt, self.tx.clone(), path, name);
-            }
-            FileOpAction::DeleteToTrash(paths) => {
-                if !paths.is_empty() {
-                    if file_ops::contains_network_path(&paths) {
-                        // ネットワークドライブにはゴミ箱がないため、必ず自前確認ダイアログを表示する
-                        self.confirm_permanent_delete = Some(PermanentDeletePrompt {
-                            paths,
-                            is_network: true,
-                        });
-                    } else {
-                        let count = paths.len();
-                        file_ops::spawn_trash_delete(&self.rt, self.tx.clone(), paths);
-                        self.show_toast(format!(
-                            "🗑 {} 件をゴミ箱へ移動します（Ctrl+Z で取り消し）",
-                            count
-                        ));
-                    }
-                }
-            }
-            FileOpAction::DeletePermanently(paths) => {
-                if !paths.is_empty() {
-                    let is_network = file_ops::contains_network_path(&paths);
-                    self.confirm_permanent_delete =
-                        Some(PermanentDeletePrompt { paths, is_network });
-                }
-            }
-            FileOpAction::MoveTo(paths, dest) => {
-                self.start_transfer(paths, dest, ClipboardAction::Move);
-            }
-            FileOpAction::CopyTo(paths, dest) => {
-                self.start_transfer(paths, dest, ClipboardAction::Copy);
-            }
-            FileOpAction::CreateEntry { is_dir, target } => {
-                file_ops::spawn_create(&self.rt, self.tx.clone(), is_dir, target);
-            }
-            FileOpAction::Open(path) => {
-                if let Err(e) = file_ops::open_path(&path) {
-                    self.last_errors = vec![e];
-                }
-            }
-            FileOpAction::Reveal(path) => {
-                file_ops::reveal_path(&path);
-            }
-            FileOpAction::ConvertToPdf(paths) => {
-                let targets = pdf_convert::filter_convertible_files(&paths);
-                if !targets.is_empty() {
-                    let op_id = self.next_op_id;
-                    self.next_op_id += 1;
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
-                    let total = targets.len();
-                    self.active_file_ops.push(ActiveFileOp {
-                        id: op_id,
-                        label: "PDF に変換中...".to_string(),
-                        completed: 0,
-                        total,
-                        current_item: "変換エンジンを起動中...".to_string(),
-                        cancel_flag: cancel_flag.clone(),
-                    });
-                    pdf_convert::spawn_convert_to_pdf(
-                        &self.rt,
-                        self.tx.clone(),
-                        op_id,
-                        cancel_flag,
-                        targets,
-                    );
-                }
-            }
-            FileOpAction::CompressToZip(paths) => {
-                if !paths.is_empty() {
-                    let op_id = self.next_op_id;
-                    self.next_op_id += 1;
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
-                    let total = paths.len();
-                    self.active_file_ops.push(ActiveFileOp {
-                        id: op_id,
-                        label: "ZIP に圧縮中...".to_string(),
-                        completed: 0,
-                        total,
-                        current_item: "準備中...".to_string(),
-                        cancel_flag: cancel_flag.clone(),
-                    });
-                    archive::spawn_compress_to_zip(
-                        &self.rt,
-                        self.tx.clone(),
-                        op_id,
-                        cancel_flag,
-                        paths,
-                    );
-                }
-            }
-            FileOpAction::ExtractZip(paths) => {
-                let targets = archive::filter_zip_files(&paths);
-                if !targets.is_empty() {
-                    let op_id = self.next_op_id;
-                    self.next_op_id += 1;
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
-                    let total = targets.len();
-                    self.active_file_ops.push(ActiveFileOp {
-                        id: op_id,
-                        label: "ZIP を展開中...".to_string(),
-                        completed: 0,
-                        total,
-                        current_item: "準備中...".to_string(),
-                        cancel_flag: cancel_flag.clone(),
-                    });
-                    archive::spawn_extract_zips(
-                        &self.rt,
-                        self.tx.clone(),
-                        op_id,
-                        cancel_flag,
-                        targets,
-                    );
-                }
-            }
-        }
-    }
 }
 
-/// 衝突解決済みの `(コピー／移動元, 出力先)` の組
-type PlannedPairs = Vec<(PathBuf, PathBuf)>;
+fn lane_sections(lane: &Lane) -> Vec<(usize, PathBuf)> {
+    lane.columns
+        .iter()
+        .flat_map(|c| &c.sections)
+        .map(|s| (lane.id, s.path.clone()))
+        .collect()
+}
 
-/// 切り取り貼り付けの追跡状態
-struct PendingCutClear {
-    /// 衝突チェック中の転送要求
-    request_id: u64,
-    /// 実行中の転送操作（衝突解決後に決まる）
-    op_id: Option<u64>,
-    /// 貼り付け時点のクリップボード番号（変わっていたら他アプリが別の物をコピーした）
-    clipboard_seq: u32,
+/// 開いている全フォルダを `(レーン ID, パス)` で集める
+fn open_sections(tabs: &[Tab]) -> Vec<(usize, PathBuf)> {
+    tabs.iter()
+        .flat_map(|t| &t.lanes)
+        .flat_map(lane_sections)
+        .collect()
 }
 
 fn is_lnk_path(path: &Path) -> bool {
@@ -1502,6 +904,8 @@ impl eframe::App for FilerApp {
         if self.clipboard.is_some() && drag_handler::clipboard_sequence() != self.clipboard_seq {
             self.clipboard = None;
         }
+        self.refresh_drive_space(ctx.input(|i| i.viewport().focused).unwrap_or(true));
+
         // ファイル操作実行中の終了ガード
         if ctx.input(|i| i.viewport().close_requested())
             && !self.active_file_ops.is_empty()
@@ -1562,7 +966,11 @@ impl eframe::App for FilerApp {
         ui::palette::show_palette(self, ctx, &mut actions);
         ui::preview_panel::show_quick_look(self, ctx);
         ui::dialogs::show_dialogs(self, ctx);
+        ui::batch_rename_dialog::show_batch_rename(self, ctx);
+        self.cancel_rename_if_out_of_view(ctx);
         ui::lane_view::show_drag_ghost(self, ctx);
+
+        self.cancel_stale_folder_size();
 
         // 全パネルのドロップ判定が完了した後に、未処理のドラッグ状態をクリアする
         if self.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down()) {

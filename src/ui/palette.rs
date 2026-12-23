@@ -5,6 +5,7 @@ use crate::app::FilerApp;
 use crate::shortcuts::FrameActions;
 use crate::tools;
 use crate::types::{FileOpAction, PaletteMode};
+use crate::undo::UndoDirection;
 
 /// What the palette asks for once the window has been drawn.
 #[derive(Default)]
@@ -87,6 +88,9 @@ fn command_list(app: &FilerApp) -> Vec<(String, String)> {
         ("📁 新規フォルダ作成", "create_folder"),
         ("✏ 名前変更 (F2)", "rename"),
         ("🗑 ゴミ箱へ移動 (Del)", "delete"),
+        ("↩ 取り消し (Ctrl+Z)", "undo"),
+        ("↪ やり直し (Ctrl+Y)", "redo"),
+        ("📏 選択した項目のサイズを計算", "measure_size"),
         ("📋 コピー (Ctrl+C)", "copy"),
         ("✂ 切り取り (Ctrl+X)", "cut"),
         ("⚙ 設定フォルダを開く", "open_config_dir"),
@@ -126,14 +130,17 @@ fn show_commands(ui: &mut egui::Ui, app: &mut FilerApp, out: &mut PaletteOutcome
     }
 }
 
-/// The folder a command acts on and the selection in that column: the column
-/// the palette was opened from, else the hovered one, else the active one.
+/// The column the palette was opened from, else the hovered one, else the active one.
+fn target_column(app: &FilerApp) -> Option<(usize, usize)> {
+    app.palette_target_col
+        .or_else(|| app.hovered_lane_idx.zip(app.hovered_col_idx))
+        .or_else(|| app.active_lane_idx.zip(app.active_col_idx))
+}
+
+/// The folder a command acts on and the selection in that column.
 fn command_target(app: &FilerApp) -> (PathBuf, Vec<PathBuf>) {
     let tab = app.tabs.get(app.active_tab_idx);
-    let target_col = app
-        .palette_target_col
-        .or_else(|| app.hovered_lane_idx.zip(app.hovered_col_idx))
-        .or_else(|| app.active_lane_idx.zip(app.active_col_idx));
+    let target_col = target_column(app);
 
     let current_path = target_col
         .and_then(|(l_idx, c_idx)| {
@@ -206,21 +213,25 @@ fn run_command(app: &mut FilerApp, id: &str, out: &mut PaletteOutcome) {
             app.palette_input.clear();
         }
         "rename" => {
-            if let Some(path) = selected_paths.into_iter().next() {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                app.renaming_path = Some((path, name, true));
+            if let Some((l_idx, c_idx)) = target_column(app) {
+                app.begin_rename(l_idx, c_idx);
             }
             out.close = true;
         }
-        "delete" | "copy" | "cut" => {
+        "undo" | "redo" => {
+            app.trigger_undo(if id == "undo" {
+                UndoDirection::Undo
+            } else {
+                UndoDirection::Redo
+            });
+            out.close = true;
+        }
+        "delete" | "copy" | "cut" | "measure_size" => {
             if !selected_paths.is_empty() {
                 out.op = Some(match id {
                     "delete" => FileOpAction::DeleteToTrash(selected_paths),
                     "copy" => FileOpAction::Copy(selected_paths),
+                    "measure_size" => FileOpAction::MeasureSize(selected_paths),
                     _ => FileOpAction::Cut(selected_paths),
                 });
             }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::types::{EntryList, FilterMode, SortMode, ViewMode};
+use crate::types::{DirEntry, EntryList, FilterMode, SortMode, ViewMode};
 
 /// カラム内絞り込み用マッチング（大文字小文字無視・NFKC正規化・スペース区切り AND）
 pub fn matches_filter_query(name: &str, query: &str) -> bool {
@@ -267,6 +267,17 @@ impl Column {
             filter_query: String::new(),
             filter_open: false,
         }
+    }
+
+    /// 絞り込み・並べ替えを適用した、画面に並んでいる順の項目
+    pub fn entries_in_display_order(&mut self) -> impl Iterator<Item = &DirEntry> {
+        let (mode, desc, filter) = (self.sort_mode, self.sort_desc, self.filter_mode);
+        let query = &self.filter_query;
+        self.sections.iter_mut().flat_map(move |sec| {
+            sec.display_indices(mode, desc, filter, query);
+            let entries = &sec.entries;
+            sec.cached_indices.iter().filter_map(|&i| entries.get(i))
+        })
     }
 }
 

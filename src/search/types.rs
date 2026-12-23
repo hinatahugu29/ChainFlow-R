@@ -7,9 +7,35 @@ use std::sync::Arc;
 pub struct SearchEntry {
     pub name: String,
     pub path: PathBuf,
+    pub is_dir: bool,
     pub size: u64,
     pub mtime: i64,
     pub norm_name: String, // 検索用に正規化（小文字・NFKC）された名前
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KindFilter {
+    #[default]
+    All,
+    Files,
+    Folders,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Folder,
+    Size,
+    Date,
+}
+
+/// 検索語・種類・並び順（結果の一覧を決める条件一式）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchView {
+    pub query: String,
+    pub kind: KindFilter,
+    /// `None` は見つかった順。`(キー, 降順か)`
+    pub sort: Option<(SortKey, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,13 +58,14 @@ pub struct SearchTab {
     pub id: usize,
     pub title: String,
     pub root_path: PathBuf,
-    pub query: String,
+    pub view: SearchView,
+    /// 最後に依頼した絞り込みの番号（これより古い結果は捨てる）
+    pub filter_gen: u64,
     /// キー入力ごとの絞り込みスレッドへ複製せずに渡せるよう Arc で共有する
     pub snapshot: Arc<Vec<Arc<SearchEntry>>>,
     pub filtered_results: Vec<Arc<SearchEntry>>,
     pub is_scanning: bool,
     pub scanned_count: usize,
-    pub total_files_hint: Option<usize>,
     pub selected_indices: HashSet<usize>,
     pub last_selected: Option<usize>,
     pub last_error: Option<String>,
@@ -58,12 +85,16 @@ impl SearchTab {
             id,
             title,
             root_path,
-            query: "*".to_string(),
+            view: SearchView {
+                query: "*".to_string(),
+                kind: KindFilter::default(),
+                sort: None,
+            },
+            filter_gen: 0,
             snapshot: Arc::new(Vec::new()),
             filtered_results: Vec::new(),
             is_scanning: true,
             scanned_count: 0,
-            total_files_hint: None,
             selected_indices: HashSet::new(),
             last_selected: None,
             last_error: None,
