@@ -23,6 +23,7 @@ use crate::ui;
 use crate::ui::batch_rename_dialog::BatchRenameDialog;
 use crate::undo::{self, UndoDirection, UndoStack};
 
+mod listing_order;
 mod messages;
 mod ops;
 
@@ -52,11 +53,13 @@ pub struct FilerApp {
     pub recent_paths: Vec<PathBuf>,
     pub hidden_deleted_paths: HashSet<PathBuf>,
     pub dir_cache: DirCache,
-    /// フォルダごとに、画面へ反映済みの列挙結果の通し番号（これより古い結果は捨てる）
-    applied_listing_seq: HashMap<PathBuf, u64>,
+    /// 遅れて届いた古い一覧を捨てるための、フォルダごとの反映済みの記録
+    listing_order: listing_order::ListingOrder,
     pub dir_watcher: DirWatcher,
     pub path_is_dir_cache: HashMap<PathBuf, bool>,
     pending_path_kind_checks: HashSet<PathBuf>,
+    /// 判定をやり直した回数（やり直す前に始めた判定の結果を捨てるため）
+    path_kind_generation: u64,
     pub window_hwnd: isize,
     was_window_focused: bool,
     /// 非アクティブ中の定期再読み込みの直近実行時刻（アクティブ中は None）
@@ -190,10 +193,11 @@ impl FilerApp {
             recent_paths,
             hidden_deleted_paths: HashSet::new(),
             dir_cache: DirCache::default(),
-            applied_listing_seq: HashMap::new(),
+            listing_order: Default::default(),
             dir_watcher: DirWatcher::new(cc.egui_ctx.clone()),
             path_is_dir_cache: HashMap::new(),
             pending_path_kind_checks: HashSet::new(),
+            path_kind_generation: 0,
             window_hwnd: crate::win_chrome::extract_hwnd(cc),
             was_window_focused: true,
             last_unfocused_poll: None,
@@ -372,11 +376,13 @@ impl FilerApp {
             let owned = path.to_path_buf();
             self.pending_path_kind_checks.insert(owned.clone());
             let tx = self.tx.clone();
+            let generation = self.path_kind_generation;
             self.rt.spawn_for_path(&owned.clone(), move || {
                 let is_dir = owned.is_dir();
                 let _ = tx.send(AppMessage::PathKindResolved {
                     path: owned,
                     is_dir,
+                    generation,
                 });
             });
         }
@@ -391,6 +397,7 @@ impl FilerApp {
         self.dir_watcher.clear_failed();
         self.path_is_dir_cache.clear();
         self.pending_path_kind_checks.clear();
+        self.path_kind_generation += 1;
         self.preview_cache.invalidate();
         self.reload_all_sections();
     }
@@ -766,10 +773,10 @@ impl FilerApp {
                 if let Some(target) = crate::shortcut_lnk::resolve_lnk_dir_target(&lnk) {
                     let dir_path = lnk.parent().map(Path::to_path_buf).unwrap_or_default();
                     let _ = tx.send(AppMessage::LnkTargetsResolved {
-                        lane_id,
                         dir_path,
                         resolved: vec![(lnk, target)],
                         unresolved: Vec::new(),
+                        seq: None,
                     });
                 }
             });

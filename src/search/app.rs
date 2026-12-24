@@ -53,7 +53,7 @@ impl SearchApp {
         let first_id = 0;
         let first_tab = SearchTab::new(first_id, initial_path.clone());
         spawn_snapshot_worker(
-            first_id,
+            (first_id, first_tab.scan_gen),
             initial_path,
             tx.clone(),
             first_tab.cancel.clone(),
@@ -80,10 +80,11 @@ impl SearchApp {
             self.next_tab_id += 1;
             let new_tab = SearchTab::new(tab_id, path.clone());
             let cancel = new_tab.cancel.clone();
+            let scan = new_tab.scan_gen;
             self.tabs.push(new_tab);
             self.active_tab_idx = self.tabs.len() - 1;
             self.focus_search_input = true;
-            spawn_snapshot_worker(tab_id, path, self.tx.clone(), cancel, None);
+            spawn_snapshot_worker((tab_id, scan), path, self.tx.clone(), cancel, None);
         }
     }
 
@@ -105,11 +106,12 @@ impl SearchApp {
         };
         tab.cancel.store(true, Ordering::Relaxed);
         tab.cancel = Arc::new(AtomicBool::new(false));
+        tab.scan_gen += 1;
         tab.is_scanning = true;
         tab.scanned_count = 0;
         tab.last_error = None;
         spawn_snapshot_worker(
-            tab.id,
+            (tab.id, tab.scan_gen),
             tab.root_path.clone(),
             self.tx.clone(),
             tab.cancel.clone(),
@@ -117,25 +119,44 @@ impl SearchApp {
         );
     }
 
+    /// 走査の結果を受け取るタブ（再スキャンで追い越された走査の結果なら None）
+    fn scanning_tab(&mut self, tab_id: usize, scan: u64) -> Option<&mut SearchTab> {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id && t.scan_gen == scan)
+    }
+
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             let mut filter_req = None;
 
             match msg {
-                SearchMessage::SnapshotProgress { tab_id, count } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                SearchMessage::SnapshotProgress {
+                    tab_id,
+                    scan,
+                    count,
+                } => {
+                    if let Some(tab) = self.scanning_tab(tab_id, scan) {
                         tab.scanned_count = count;
                     }
                 }
-                SearchMessage::SnapshotFinished { tab_id, entries } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                SearchMessage::SnapshotFinished {
+                    tab_id,
+                    scan,
+                    entries,
+                } => {
+                    if let Some(tab) = self.scanning_tab(tab_id, scan) {
                         tab.snapshot = Arc::new(entries.into_iter().map(Arc::new).collect());
                         tab.is_scanning = false;
                         filter_req = Some(tab_id);
                     }
                 }
-                SearchMessage::SearchError { tab_id, error } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                SearchMessage::SearchError {
+                    tab_id,
+                    scan,
+                    error,
+                } => {
+                    if let Some(tab) = self.scanning_tab(tab_id, scan) {
                         tab.last_error = Some(error);
                         tab.is_scanning = false;
                     }

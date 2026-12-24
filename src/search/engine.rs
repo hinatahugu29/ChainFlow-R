@@ -96,7 +96,7 @@ fn walk_dir(
 
 /// 指定フォルダ以下を走査してスナップショットを作る。`cancel` が立ったら途中で打ち切り、結果は送らない。
 pub fn spawn_snapshot_worker(
-    tab_id: usize,
+    (tab_id, scan): (usize, u64),
     root_path: PathBuf,
     tx: Sender<SearchMessage>,
     cancel: Arc<AtomicBool>,
@@ -111,6 +111,7 @@ pub fn spawn_snapshot_worker(
         if !root_path.exists() {
             let _ = tx.send(SearchMessage::SearchError {
                 tab_id,
+                scan,
                 error: format!("パスが存在しません: {}", root_path.display()),
             });
             repaint();
@@ -120,7 +121,11 @@ pub fn spawn_snapshot_worker(
         let progress_tx = std::sync::Mutex::new(tx.clone());
         let on_progress = |count: usize| {
             if let Ok(t) = progress_tx.lock() {
-                let _ = t.send(SearchMessage::SnapshotProgress { tab_id, count });
+                let _ = t.send(SearchMessage::SnapshotProgress {
+                    tab_id,
+                    scan,
+                    count,
+                });
             }
             repaint();
         };
@@ -129,6 +134,7 @@ pub fn spawn_snapshot_worker(
         };
         let _ = tx.send(SearchMessage::SnapshotFinished {
             tab_id,
+            scan,
             entries: results,
         });
         repaint();
@@ -331,7 +337,7 @@ mod tests {
     fn cancelled_snapshot_sends_no_result() {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(true));
-        spawn_snapshot_worker(0, std::env::temp_dir(), tx, cancel, None);
+        spawn_snapshot_worker((0, 0), std::env::temp_dir(), tx, cancel, None);
         let got = rx.recv_timeout(std::time::Duration::from_secs(5));
         assert!(
             !matches!(got, Ok(SearchMessage::SnapshotFinished { .. })),

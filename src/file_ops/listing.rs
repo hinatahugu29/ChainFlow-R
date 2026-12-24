@@ -181,6 +181,12 @@ pub fn spawn_poll_directory(rt: &Runtime, tx: Sender<AppMessage>, lane_id: usize
     spawn_load_directory_inner(rt, tx, lane_id, path, false);
 }
 
+/// 列挙の依頼に振る通し番号（大きいほど新しい）
+pub fn next_listing_seq() -> u64 {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    NEXT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(super) fn spawn_load_directory_inner(
     rt: &Runtime,
     tx: Sender<AppMessage>,
@@ -189,8 +195,7 @@ pub(super) fn spawn_load_directory_inner(
     resolve_lnks: bool,
 ) {
     // 依頼した時点（UI スレッド）で番号を振る。完了順ではなく依頼順で新旧を判定するため
-    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = next_listing_seq();
     rt.spawn_for_path(&path.clone(), move || {
         let (entries, error) = match read_directory_entries(&path) {
             Ok(v) => (v, None),
@@ -228,10 +233,10 @@ pub(super) fn spawn_load_directory_inner(
                 }
             }
             let _ = tx.send(AppMessage::LnkTargetsResolved {
-                lane_id,
                 dir_path: path,
                 resolved,
                 unresolved,
+                seq: Some(seq),
             });
         }
     });

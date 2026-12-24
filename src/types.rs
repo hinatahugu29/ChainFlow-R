@@ -365,20 +365,21 @@ pub enum AppMessage {
         space: Option<DiskSpace>,
     },
     /// 他のプロセス（search.exe）から「この場所を開いて」と頼まれた
-    OpenRequested {
-        path: PathBuf,
-    },
+    OpenRequested { path: PathBuf },
     LnkTargetsResolved {
-        lane_id: usize,
         dir_path: PathBuf,
         resolved: Vec<(PathBuf, PathBuf)>,
         /// 解決を試みたが、フォルダを指していなかった（または解決できなかった）ショートカット。
         /// 前回の一覧から引き継いだ解決結果を取り消すために使う
         unresolved: Vec<PathBuf>,
+        /// 元になった列挙の通し番号。1 件だけを個別に解決した時は `None`（常に反映する）
+        seq: Option<u64>,
     },
     PathKindResolved {
         path: PathBuf,
         is_dir: bool,
+        /// 依頼した時点の `path_kind_generation`
+        generation: u64,
     },
     TransferPrepared {
         request_id: u64,

@@ -39,17 +39,21 @@ pub struct SearchView {
 }
 
 #[derive(Debug, Clone)]
+/// `scan` はどの走査の結果か（再スキャンの前に始めた走査の結果を捨てるため）
 pub enum SearchMessage {
     SnapshotProgress {
         tab_id: usize,
+        scan: u64,
         count: usize,
     },
     SnapshotFinished {
         tab_id: usize,
+        scan: u64,
         entries: Vec<SearchEntry>,
     },
     SearchError {
         tab_id: usize,
+        scan: u64,
         error: String,
     },
 }
@@ -65,6 +69,8 @@ pub struct SearchTab {
     pub snapshot: Arc<Vec<Arc<SearchEntry>>>,
     pub filtered_results: Vec<Arc<SearchEntry>>,
     pub is_scanning: bool,
+    /// 最後に始めた走査の番号
+    pub scan_gen: u64,
     pub scanned_count: usize,
     pub selected_indices: HashSet<usize>,
     pub last_selected: Option<usize>,
@@ -94,6 +100,7 @@ impl SearchTab {
             snapshot: Arc::new(Vec::new()),
             filtered_results: Vec::new(),
             is_scanning: true,
+            scan_gen: 0,
             scanned_count: 0,
             selected_indices: HashSet::new(),
             last_selected: None,

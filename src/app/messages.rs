@@ -1,5 +1,6 @@
 //! バックグラウンド処理から届いた通知を画面の状態へ反映する
 
+use super::listing_order::{sections_showing, take_reveal};
 use super::*;
 use crate::types::DirEntry;
 use crate::types::EntryList;
@@ -18,30 +19,39 @@ impl FilerApp {
                     // 後から依頼した列挙の結果がすでに反映済みなら、遅れて届いた古い結果は捨てる。
                     // ネットワーク上のフォルダは複数のワーカーで並行して列挙されるため、
                     // 完了順が依頼順と入れ替わり、一覧が新旧を行き来してしまう
-                    _ if !self.accept_listing_seq(&path, seq) => {}
+                    _ if !self.listing_order.accept_listing(&path, seq) => {}
                     Some(err) => {
                         // 読めなかった時はキャッシュを汚さず、表示中の一覧（あれば）を残したままエラーを示す
                         self.dir_cache.invalidate(&path);
-                        if let Some(sec) = self.section_mut(lane_id, &path) {
-                            sec.set_load_error(err);
+                        // 同じフォルダを待つ他のレーンにも示す（そのレーンの結果はこれより古ければ
+                        // 捨てられるため、示さないと読み込み中のまま残る）
+                        for sec in sections_showing(&mut self.tabs, &path) {
+                            sec.set_load_error(err.clone());
                         }
                     }
                     None => self.on_directory_loaded(lane_id, path, entries),
                 },
                 AppMessage::LnkTargetsResolved {
-                    lane_id,
                     dir_path,
                     resolved,
                     unresolved,
-                } => self.on_lnk_targets_resolved(lane_id, dir_path, resolved, unresolved),
+                    seq,
+                } => self.on_lnk_targets_resolved(dir_path, resolved, unresolved, seq),
                 AppMessage::UndoCompleted {
                     direction,
                     retry,
                     inverse,
                 } => self.on_undo_completed(direction, retry, inverse),
-                AppMessage::PathKindResolved { path, is_dir } => {
-                    self.pending_path_kind_checks.remove(&path);
-                    self.path_is_dir_cache.insert(path, is_dir);
+                AppMessage::PathKindResolved {
+                    path,
+                    is_dir,
+                    generation,
+                } => {
+                    // F5 より前に始めた判定（切断中だった NAS など）で、取り直した結果を上書きしない
+                    if generation == self.path_kind_generation {
+                        self.pending_path_kind_checks.remove(&path);
+                        self.path_is_dir_cache.insert(path, is_dir);
+                    }
                 }
                 AppMessage::TransferPrepared {
                     request_id,
@@ -110,26 +120,6 @@ impl FilerApp {
         }
     }
 
-    /// 列挙結果の通し番号が、そのフォルダで反映済みのものより新しければ記録して true を返す
-    fn accept_listing_seq(&mut self, path: &Path, seq: u64) -> bool {
-        if self
-            .applied_listing_seq
-            .get(path)
-            .is_some_and(|&applied| applied > seq)
-        {
-            return false;
-        }
-        if self.applied_listing_seq.len() > 512 {
-            let open: HashSet<PathBuf> = open_sections(&self.tabs)
-                .into_iter()
-                .map(|(_, p)| p)
-                .collect();
-            self.applied_listing_seq.retain(|p, _| open.contains(p));
-        }
-        self.applied_listing_seq.insert(path.to_path_buf(), seq);
-        true
-    }
-
     fn on_directory_loaded(&mut self, lane_id: usize, path: PathBuf, mut entries: Vec<DirEntry>) {
         // 列挙直後は `.lnk` が未解決。引き継がないとフォルダを指すショートカットが
         // 一瞬ファイル側へ並び替わり、後追い解決で元に戻る
@@ -148,19 +138,13 @@ impl FilerApp {
         self.dir_cache.insert(path.clone(), entries.clone());
         // 同じフォルダを開いている他のレーンにも反映する（反映済みより古い結果は捨てるので、
         // 他レーンが依頼した列挙の結果を待たずに最新へ揃える）
-        for sec in self
-            .tabs
-            .iter_mut()
-            .flat_map(|t| &mut t.lanes)
-            .flat_map(|l| &mut l.columns)
-            .flat_map(|c| &mut c.sections)
-            .filter(|s| s.path == path)
-        {
+        for sec in sections_showing(&mut self.tabs, &path) {
             if sec.is_loading || sec.load_error.is_some() || sec.entries != entries {
                 sec.set_entries(entries.clone());
             }
         }
-        self.apply_pending_reveal(lane_id, &path);
+        self.apply_pending_reveal(lane_id, &path, &entries);
+        self.listing_order.prune(&self.tabs);
     }
 
     /// 分かっている `.lnk` の解決結果を引き継ぐ（変更検知でキャッシュが破棄されていても、
@@ -195,37 +179,37 @@ impl FilerApp {
     }
 
     /// 「この項目を表示して」と頼まれていた一覧が届いたら、その項目を選んで見える位置へ送る
-    fn apply_pending_reveal(&mut self, lane_id: usize, dir: &Path) {
-        let Some((_, target)) = self
-            .pending_reveal
-            .take_if(|(id, p)| *id == lane_id && p.parent() == Some(dir))
-        else {
+    fn apply_pending_reveal(&mut self, requester: usize, dir: &Path, entries: &[DirEntry]) {
+        let Some((t, l, target)) = take_reveal(
+            &mut self.pending_reveal,
+            &self.tabs,
+            requester,
+            dir,
+            entries,
+        ) else {
             return;
         };
-        let found = self.tabs.iter().enumerate().find_map(|(t, tab)| {
-            let l = tab.lanes.iter().position(|l| l.id == lane_id)?;
-            Some((t, l))
-        });
-        if let Some((t, l)) = found {
-            self.select_entries(t, l, 0, vec![target.clone()], false, false);
-            if t == self.active_tab_idx {
-                self.active_lane_idx = Some(l);
-                self.active_col_idx = Some(0);
-                self.scroll_to_entry(l, 0, &target);
-            }
+        self.select_entries(t, l, 0, vec![target.clone()], false, false);
+        if t == self.active_tab_idx {
+            self.active_lane_idx = Some(l);
+            self.active_col_idx = Some(0);
+            self.scroll_to_entry(l, 0, &target);
         }
     }
 
     fn on_lnk_targets_resolved(
         &mut self,
-        lane_id: usize,
         dir_path: PathBuf,
         resolved: Vec<(PathBuf, PathBuf)>,
         unresolved: Vec<PathBuf>,
+        seq: Option<u64>,
     ) {
+        if seq.is_some_and(|seq| !self.listing_order.accept_lnk_targets(&dir_path, seq)) {
+            return;
+        }
         self.dir_cache
             .apply_resolved_lnk_targets(&dir_path, &resolved, &unresolved);
-        if let Some(sec) = self.section_mut(lane_id, &dir_path) {
+        for sec in sections_showing(&mut self.tabs, &dir_path) {
             sec.apply_resolved_lnk_targets(&resolved, &unresolved);
         }
         // 解決待ちだったショートカットがまだ単独選択されていれば、フォルダとして開き直す
@@ -271,8 +255,12 @@ impl FilerApp {
         for p in restored_paths {
             self.hidden_deleted_paths.remove(p);
         }
+        // 操作が終わる前に始めた列挙は、消した項目を含むなど古い内容なので反映しない
+        // （開いているフォルダは、この後 `reload_affected_sections` で取り直す）
+        let seq = file_ops::next_listing_seq();
         for dir in affected_dirs {
             self.dir_cache.invalidate(dir);
+            self.listing_order.supersede(dir, seq);
         }
         self.preview_cache.invalidate();
         self.last_drive_space_check = None;
