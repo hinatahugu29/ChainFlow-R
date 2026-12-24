@@ -13,8 +13,12 @@ impl FilerApp {
                     path,
                     entries,
                     error,
-                    keep_lnk_targets,
+                    seq,
                 } => match error {
+                    // 後から依頼した列挙の結果がすでに反映済みなら、遅れて届いた古い結果は捨てる。
+                    // ネットワーク上のフォルダは複数のワーカーで並行して列挙されるため、
+                    // 完了順が依頼順と入れ替わり、一覧が新旧を行き来してしまう
+                    _ if !self.accept_listing_seq(&path, seq) => {}
                     Some(err) => {
                         // 読めなかった時はキャッシュを汚さず、表示中の一覧（あれば）を残したままエラーを示す
                         self.dir_cache.invalidate(&path);
@@ -22,13 +26,14 @@ impl FilerApp {
                             sec.set_load_error(err);
                         }
                     }
-                    None => self.on_directory_loaded(lane_id, path, entries, keep_lnk_targets),
+                    None => self.on_directory_loaded(lane_id, path, entries),
                 },
                 AppMessage::LnkTargetsResolved {
                     lane_id,
                     dir_path,
                     resolved,
-                } => self.on_lnk_targets_resolved(lane_id, dir_path, resolved),
+                    unresolved,
+                } => self.on_lnk_targets_resolved(lane_id, dir_path, resolved, unresolved),
                 AppMessage::UndoCompleted {
                     direction,
                     retry,
@@ -105,16 +110,30 @@ impl FilerApp {
         }
     }
 
-    fn on_directory_loaded(
-        &mut self,
-        lane_id: usize,
-        path: PathBuf,
-        mut entries: Vec<DirEntry>,
-        keep_lnk_targets: bool,
-    ) {
-        if keep_lnk_targets {
-            self.inherit_lnk_targets(&path, &mut entries);
+    /// 列挙結果の通し番号が、そのフォルダで反映済みのものより新しければ記録して true を返す
+    fn accept_listing_seq(&mut self, path: &Path, seq: u64) -> bool {
+        if self
+            .applied_listing_seq
+            .get(path)
+            .is_some_and(|&applied| applied > seq)
+        {
+            return false;
         }
+        if self.applied_listing_seq.len() > 512 {
+            let open: HashSet<PathBuf> = open_sections(&self.tabs)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            self.applied_listing_seq.retain(|p, _| open.contains(p));
+        }
+        self.applied_listing_seq.insert(path.to_path_buf(), seq);
+        true
+    }
+
+    fn on_directory_loaded(&mut self, lane_id: usize, path: PathBuf, mut entries: Vec<DirEntry>) {
+        // 列挙直後は `.lnk` が未解決。引き継がないとフォルダを指すショートカットが
+        // 一瞬ファイル側へ並び替わり、後追い解決で元に戻る
+        self.inherit_lnk_targets(&path, &mut entries);
         // バックグラウンド列挙に現れた項目は、ローカルであれば実在確定として伏せ札を解除する
         if !self.hidden_deleted_paths.is_empty() {
             if !file_ops::is_network_path(&path) {
@@ -127,21 +146,44 @@ impl FilerApp {
         }
         let entries: EntryList = std::sync::Arc::new(entries);
         self.dir_cache.insert(path.clone(), entries.clone());
-        if let Some(sec) = self.section_mut(lane_id, &path) {
+        // 同じフォルダを開いている他のレーンにも反映する（反映済みより古い結果は捨てるので、
+        // 他レーンが依頼した列挙の結果を待たずに最新へ揃える）
+        for sec in self
+            .tabs
+            .iter_mut()
+            .flat_map(|t| &mut t.lanes)
+            .flat_map(|l| &mut l.columns)
+            .flat_map(|c| &mut c.sections)
+            .filter(|s| s.path == path)
+        {
             if sec.is_loading || sec.load_error.is_some() || sec.entries != entries {
-                sec.set_entries(entries);
+                sec.set_entries(entries.clone());
             }
         }
         self.apply_pending_reveal(lane_id, &path);
     }
 
-    /// `.lnk` の解決を省いた再列挙では、分かっている解決結果を引き継ぐ
+    /// 分かっている `.lnk` の解決結果を引き継ぐ（変更検知でキャッシュが破棄されていても、
+    /// 表示中の一覧から引き継ぐ。誤りは後追い解決の `unresolved` で取り消される）
     fn inherit_lnk_targets(&mut self, path: &Path, entries: &mut [DirEntry]) {
-        let Some(prev) = self.dir_cache.get(path) else {
-            return;
-        };
-        let known: HashMap<&Path, &PathBuf> = prev
+        if !entries
             .iter()
+            .any(|e| e.resolved_dir_target.is_none() && is_lnk_path(&e.path))
+        {
+            return;
+        }
+        let cached = self.dir_cache.get(path);
+        let shown = self
+            .tabs
+            .iter()
+            .flat_map(|t| &t.lanes)
+            .flat_map(|l| &l.columns)
+            .flat_map(|c| &c.sections)
+            .filter(|s| s.path == path);
+        let known: HashMap<&Path, &PathBuf> = cached
+            .iter()
+            .flat_map(|list| list.iter())
+            .chain(shown.flat_map(|s| s.entries.iter()))
             .filter_map(|e| Some((e.path.as_path(), e.resolved_dir_target.as_ref()?)))
             .collect();
         for e in entries
@@ -179,11 +221,12 @@ impl FilerApp {
         lane_id: usize,
         dir_path: PathBuf,
         resolved: Vec<(PathBuf, PathBuf)>,
+        unresolved: Vec<PathBuf>,
     ) {
         self.dir_cache
-            .apply_resolved_lnk_targets(&dir_path, &resolved);
+            .apply_resolved_lnk_targets(&dir_path, &resolved, &unresolved);
         if let Some(sec) = self.section_mut(lane_id, &dir_path) {
-            sec.apply_resolved_lnk_targets(&resolved);
+            sec.apply_resolved_lnk_targets(&resolved, &unresolved);
         }
         // 解決待ちだったショートカットがまだ単独選択されていれば、フォルダとして開き直す
         if let Some((t, l, c, lnk)) = self.pending_lnk_open.take() {

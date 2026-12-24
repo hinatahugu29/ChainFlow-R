@@ -73,14 +73,14 @@ impl DirCache {
         }
     }
 
-    pub fn apply_resolved_lnk_targets(&mut self, dir_path: &Path, resolved: &[(PathBuf, PathBuf)]) {
+    pub fn apply_resolved_lnk_targets(
+        &mut self,
+        dir_path: &Path,
+        resolved: &[(PathBuf, PathBuf)],
+        unresolved: &[PathBuf],
+    ) {
         if let Some(list) = self.entries.get_mut(dir_path) {
-            let list = Arc::make_mut(list);
-            for (lnk_path, target_dir) in resolved {
-                if let Some(entry) = list.iter_mut().find(|e| &e.path == lnk_path) {
-                    entry.resolved_dir_target = Some(target_dir.clone());
-                }
-            }
+            crate::lane::apply_lnk_resolution(list, resolved, unresolved);
         }
     }
 

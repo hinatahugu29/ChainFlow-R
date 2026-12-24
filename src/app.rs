@@ -52,6 +52,8 @@ pub struct FilerApp {
     pub recent_paths: Vec<PathBuf>,
     pub hidden_deleted_paths: HashSet<PathBuf>,
     pub dir_cache: DirCache,
+    /// フォルダごとに、画面へ反映済みの列挙結果の通し番号（これより古い結果は捨てる）
+    applied_listing_seq: HashMap<PathBuf, u64>,
     pub dir_watcher: DirWatcher,
     pub path_is_dir_cache: HashMap<PathBuf, bool>,
     pending_path_kind_checks: HashSet<PathBuf>,
@@ -188,6 +190,7 @@ impl FilerApp {
             recent_paths,
             hidden_deleted_paths: HashSet::new(),
             dir_cache: DirCache::default(),
+            applied_listing_seq: HashMap::new(),
             dir_watcher: DirWatcher::new(cc.egui_ctx.clone()),
             path_is_dir_cache: HashMap::new(),
             pending_path_kind_checks: HashSet::new(),
@@ -766,6 +769,7 @@ impl FilerApp {
                         lane_id,
                         dir_path,
                         resolved: vec![(lnk, target)],
+                        unresolved: Vec::new(),
                     });
                 }
             });

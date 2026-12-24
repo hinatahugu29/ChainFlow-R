@@ -1,6 +1,7 @@
 //! フォルダの一覧取得と、項目のメタデータ取得
 use chrono::{DateTime, Local};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::UNIX_EPOCH;
 
@@ -187,6 +188,9 @@ pub(super) fn spawn_load_directory_inner(
     path: PathBuf,
     resolve_lnks: bool,
 ) {
+    // 依頼した時点（UI スレッド）で番号を振る。完了順ではなく依頼順で新旧を判定するため
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     rt.spawn_for_path(&path.clone(), move || {
         let (entries, error) = match read_directory_entries(&path) {
             Ok(v) => (v, None),
@@ -210,24 +214,25 @@ pub(super) fn spawn_load_directory_inner(
             path: path.clone(),
             entries,
             error,
-            keep_lnk_targets: !resolve_lnks,
+            seq,
         });
 
         // `.lnk` ショートカットのフォルダ解決は一覧表示をブロックせず後追いで解決する
         if !lnk_paths.is_empty() {
             let mut resolved = Vec::new();
+            let mut unresolved = Vec::new();
             for lnk in lnk_paths {
-                if let Some(target_dir) = shortcut_lnk::resolve_lnk_dir_target(&lnk) {
-                    resolved.push((lnk, target_dir));
+                match shortcut_lnk::resolve_lnk_dir_target(&lnk) {
+                    Some(target_dir) => resolved.push((lnk, target_dir)),
+                    None => unresolved.push(lnk),
                 }
             }
-            if !resolved.is_empty() {
-                let _ = tx.send(AppMessage::LnkTargetsResolved {
-                    lane_id,
-                    dir_path: path,
-                    resolved,
-                });
-            }
+            let _ = tx.send(AppMessage::LnkTargetsResolved {
+                lane_id,
+                dir_path: path,
+                resolved,
+                unresolved,
+            });
         }
     });
 }

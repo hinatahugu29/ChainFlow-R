@@ -81,6 +81,32 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// `.lnk` の解決結果を一覧へ反映する（変化が無ければ一覧を複製しない）。変化したら true
+pub fn apply_lnk_resolution(
+    entries: &mut EntryList,
+    resolved: &[(PathBuf, PathBuf)],
+    unresolved: &[PathBuf],
+) -> bool {
+    let wanted = |e: &DirEntry| -> Option<Option<PathBuf>> {
+        if let Some((_, target)) = resolved.iter().find(|(p, _)| p == &e.path) {
+            return Some(Some(target.clone()));
+        }
+        unresolved.contains(&e.path).then_some(None)
+    };
+    if !entries
+        .iter()
+        .any(|e| wanted(e).is_some_and(|w| w != e.resolved_dir_target))
+    {
+        return false;
+    }
+    for e in Arc::make_mut(entries).iter_mut() {
+        if let Some(w) = wanted(e) {
+            e.resolved_dir_target = w;
+        }
+    }
+    true
+}
+
 pub struct Section {
     pub path: PathBuf,
     /// ディレクトリキャッシュと共有する一覧（複製せずに参照カウントで共有する）
@@ -119,27 +145,14 @@ impl Section {
         self.load_error = Some(error);
     }
 
-    /// 後追い非同期で解決された `.lnk` ターゲットを反映する
-    pub fn apply_resolved_lnk_targets(&mut self, resolved: &[(PathBuf, PathBuf)]) {
-        let needs_update = resolved.iter().any(|(lnk_path, target_dir)| {
-            self.entries
-                .iter()
-                .any(|e| &e.path == lnk_path && e.resolved_dir_target.as_ref() != Some(target_dir))
-        });
-        if !needs_update {
-            return;
-        }
-        let entries = Arc::make_mut(&mut self.entries);
-        let mut changed = false;
-        for (lnk_path, target_dir) in resolved {
-            if let Some(entry) = entries.iter_mut().find(|e| &e.path == lnk_path) {
-                if entry.resolved_dir_target.as_ref() != Some(target_dir) {
-                    entry.resolved_dir_target = Some(target_dir.clone());
-                    changed = true;
-                }
-            }
-        }
-        if changed {
+    /// 後追い非同期で解決された `.lnk` ターゲットを反映する。
+    /// `unresolved` はフォルダを指していなかったショートカットで、引き継いだ解決結果を取り消す
+    pub fn apply_resolved_lnk_targets(
+        &mut self,
+        resolved: &[(PathBuf, PathBuf)],
+        unresolved: &[PathBuf],
+    ) {
+        if apply_lnk_resolution(&mut self.entries, resolved, unresolved) {
             self.entries_dirty = true;
         }
     }
@@ -613,5 +626,40 @@ mod tests {
         assert_eq!(lane.display_path(Some(0)), PathBuf::from("C:\\Root"));
         assert_eq!(lane.display_path(Some(1)), PathBuf::from("C:\\Root\\Sub"));
         assert_eq!(lane.display_path(None), PathBuf::from("C:\\Root\\Sub"));
+    }
+
+    #[test]
+    fn lnk_resolution_sets_and_clears_targets() {
+        let mut sec = Section::new(PathBuf::from("C:\\test"));
+        let mut stale = make_entry("old.lnk", false, 1);
+        stale.resolved_dir_target = Some(PathBuf::from("C:\\gone"));
+        sec.set_entries(vec![
+            make_entry("dir.lnk", false, 1),
+            stale,
+            make_entry("a", true, 1),
+        ]);
+        let dir_lnk = PathBuf::from("C:\\test\\dir.lnk");
+        let old_lnk = PathBuf::from("C:\\test\\old.lnk");
+
+        sec.apply_resolved_lnk_targets(
+            &[(dir_lnk.clone(), PathBuf::from("C:\\target"))],
+            std::slice::from_ref(&old_lnk),
+        );
+        let names: Vec<&str> = sec
+            .display_indices(SortMode::Name, false, FilterMode::All, "")
+            .to_vec()
+            .into_iter()
+            .map(|i| sec.entries[i].name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "dir.lnk", "old.lnk"]);
+        assert!(sec
+            .entries
+            .iter()
+            .all(|e| e.path != old_lnk || e.resolved_dir_target.is_none()));
+
+        // 変化が無ければ一覧を複製しない
+        let before = sec.entries.clone();
+        sec.apply_resolved_lnk_targets(&[(dir_lnk, PathBuf::from("C:\\target"))], &[old_lnk]);
+        assert!(Arc::ptr_eq(&before, &sec.entries));
     }
 }
